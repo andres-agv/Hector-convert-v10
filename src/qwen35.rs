@@ -70,6 +70,25 @@ pub struct Options<'a> {
     pub levels: Levels,
     /// Añade la torre visual como componente opcional, en FP16 y sin cuantizar.
     pub vision: bool,
+    /// Importancia por columna para lo que vaya en HQ44 (`scripts/importancia.py`): un
+    /// `<dir>/<nombre del peso en el checkpoint>.f32` por matriz, un f32 por columna de
+    /// entrada. Con ella, cada matriz HQ44 tiene que traer la suya; sin ella, importancia 1.
+    /// Los expertos empaquetados de un MoE y el embedding (una tabla) van siempre sin ella.
+    pub importance: Option<&'a Path>,
+}
+
+/// La importancia de una matriz que va en HQ44, o vacía si no se calibra.
+fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
+    let Some(dir) = dir else { return Ok(Vec::new()) };
+    // El embedding es una tabla: se leen sus filas enteras, no se multiplica por una entrada.
+    if t.dtype != crate::hqs::v4::DTYPE || t.shape.len() != 2 || t.canonical.ends_with("token_embedding.weight") {
+        return Ok(Vec::new());
+    }
+    let cols = t.shape[1];
+    let path = dir.join(format!("{}.f32", t.source));
+    let bytes = std::fs::read(&path).with_context(|| format!("falta la importancia {}", path.display()))?;
+    ensure!(bytes.len() == cols * 4, "{}: la importancia trae {} bytes y se esperan {}", t.source, bytes.len(), cols * 4);
+    Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 /// El escalón de cada grupo de matrices. Los nombres son los dtype del HNF.
@@ -416,7 +435,7 @@ struct Planned {
 
 /// Escribe el tensor en FP16. Devuelve cuántos valores no caben exactos en FP16, para dejarlo
 /// dicho en la procedencia: BF16 tiene más exponente y menos mantisa que FP16.
-fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str) -> Result<u64> {
+fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) -> Result<u64> {
     let elements: usize = t.shape.iter().product();
     let width = if dtype == "F32" { 4 } else { 2 };
     ensure!(raw.len() == elements * width, "{}: bytes de origen que no cuadran", t.canonical);
@@ -433,8 +452,8 @@ fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str) -> Result<u64> 
                 "hq8k" => w.write_all(&crate::hqs::quantize_hq8k(&values))?,
                 "hq52k" => w.write_all(&crate::hqs::quantize_hq52k(&values))?,
                 "q8_b32" | "iq4nl_b32" => w.write_all(&crate::hqs::b32::quantize(t.dtype, &values))?,
-                // Sin calibrar: importancia 1 en todas las columnas.
-                _ => w.write_all(&crate::hqs::v4::quantize(&values, row, &[])?)?,
+                // Sin calibrar (`imp` vacía), importancia 1 en todas las columnas.
+                _ => w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?,
             }
         }
         return Ok(0);
@@ -603,7 +622,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             let source_hash = if t.parts.is_empty() {
                 let info = reader.tensor_info(&t.source).unwrap();
                 let raw = reader.read_raw(&t.source)?;
-                inexact += emit(&mut hashing, t, raw, &info.dtype)?;
+                inexact += emit(&mut hashing, t, raw, &info.dtype, &importance_for(o.importance, t)?)?;
                 xxhash_rust::xxh3::xxh3_64(raw)
             } else {
                 // Trozo a trozo, como si fueran filas seguidas de un solo tensor.
@@ -614,7 +633,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
                     let elements = (info.shape[0] * info.shape[1]) as u64;
                     let part = Planned { canonical: t.canonical.clone(), source: name.clone(), layer: t.layer,
                         shape: info.shape.clone(), change: t.change, dtype: t.dtype, bytes: stored_bytes(t.dtype, elements), parts: vec![] };
-                    inexact += emit(&mut hashing, &part, raw, &info.dtype)?;
+                    inexact += emit(&mut hashing, &part, raw, &info.dtype, &[])?;
                     source.update(raw);
                 }
                 source.digest()
@@ -667,7 +686,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
                 let info = reader.tensor_info(&t.source).unwrap();
                 let raw = reader.read_raw(&t.source)?;
                 let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-                inexact += emit(&mut hashing, t, raw, &info.dtype)?;
+                inexact += emit(&mut hashing, t, raw, &info.dtype, &[])?;
                 ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
                 vision_hashes.push((hashing.state.digest128().to_le_bytes(), xxhash_rust::xxh3::xxh3_64(raw)));
                 written = at + t.bytes;
@@ -796,6 +815,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
             Property { key: "base_id".into(), value: Value::Str(base_id) },
             Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
+            Property { key: "calibration".into(), value: Value::Str(match o.importance {
+                Some(d) => d.display().to_string(), None => "none".into() }) },
         ] });
     builder.finish(md)?;
 
@@ -961,12 +982,12 @@ mod tests {
             change: Change::PlusOne, bytes: 4, parts: vec![] };
         let raw: Vec<u8> = [0.5f32, -0.25].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut out = Vec::new();
-        assert_eq!(emit(&mut out, &t, &raw, "F32").unwrap(), 0);
+        assert_eq!(emit(&mut out, &t, &raw, "F32", &[]).unwrap(), 0);
         let values: Vec<f32> = out.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
         assert_eq!(values, vec![1.5, 0.75]);
         let plain = Planned { change: Change::None, ..t };
         let raw: Vec<u8> = [0.1f32].iter().flat_map(|v| v.to_le_bytes()).collect();
         let fine = Planned { shape: vec![1], bytes: 2, ..plain };
-        assert_eq!(emit(&mut Vec::new(), &fine, &raw, "F32").unwrap(), 1);
+        assert_eq!(emit(&mut Vec::new(), &fine, &raw, "F32", &[]).unwrap(), 1);
     }
 }

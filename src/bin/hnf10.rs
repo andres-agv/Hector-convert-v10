@@ -137,14 +137,14 @@ fn main() -> Result<()> {
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.
                 anyhow::ensure!(!compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
-                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                    && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                     "Qwen3.5 elige formato con --escalones: las opciones de Gemma no aplican");
                 let levels = match &escalones {
                     Some(spec) => helios_convert_v10::qwen35::Levels::parse(spec)?,
                     None => helios_convert_v10::qwen35::Levels::fp16(),
                 };
                 let identity = helios_convert_v10::qwen35::convert(&helios_convert_v10::qwen35::Options {
-                    model: &model, out: &out, commit: &commit, levels, vision })?;
+                    model: &model, out: &out, commit: &commit, levels, vision, importance: importance.as_deref() })?;
                 println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 return Ok(());
             }

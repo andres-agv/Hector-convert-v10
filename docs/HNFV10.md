@@ -482,3 +482,35 @@ cambio llevan el nombre y piden `--importance` a mano, con un mensaje que lo dic
 De paso, el campo de identidad demuestra para qué está: el fichero de prueba y el `emb52` convertido
 el día anterior tienen **la misma identidad y distinto sha256**, porque cambió el manifiesto (la
 ruta de calibración, 69 bytes) y no los pesos.
+
+## 17. Qwen3.5 9B: escalones e importancia frente a llama.cpp (2026-12-05)
+
+Acierto del token más probable con el prefijo correcto contra transformers en fp32, sobre
+`corpus_tecnico` y `corpus_narrativa` del banco de Héctor (583 y 964 posiciones), sin visión
+en ningún lado. Los GGUF son los de `unsloth/Qwen3.5-9B-GGUF` con llama.cpp `986cb96`. La
+importancia se capturó con `scripts/importancia.py` sobre 8.192 tokens de fichas de modelos,
+código Python y documentación de Hex-core, ajenos a los dos corpus.
+
+| variante | tamaño | técnico | narrativa |
+|---|---:|---:|---:|
+| llama IQ4_XS | 5,17 GB | 91,4 % | 91,6 % |
+| `todo=hq44` | 5,33 GB | 91,1 % | 89,1 % |
+| **`todo=hq44` + importancia** | **5,33 GB** | **93,5 %** | **93,5 %** |
+| llama Q4_K_M | 5,68 GB | 91,8 % | 92,6 % |
+| llama Q5_K_M | 6,58 GB | 95,2 % | 94,9 % |
+| `todo=hq8k,mlp=hq44,head=hq44` | 6,79 GB | 93,5 % | 93,2 % |
+| **la misma + importancia** | **6,79 GB** | **94,9 %** | **94,3 %** |
+| llama Q6_K | 7,46 GB | 95,9 % | 96,0 % |
+| `todo=hq8k,mlp=hq52` | 7,87 GB | 95,7 % | 97,4 % |
+| `todo=hq8k` | 9,53 GB | 99,0 % | 98,8 % |
+
+- **La importancia es lo que faltaba.** Sin ella el HQ44 se queda 2-3 puntos por debajo de los
+  GGUF de 4 bits (que llevan imatrix); con ella los pasa, sin que McNemar lo haga significativo
+  (p de 0,07 a 0,44), y con 0,35 GB menos que Q4_K_M. Mejora frente a sin importancia: p = 9e-05
+  en narrativa, 0,07 en técnico.
+- Con `mlp=hq44` y la cabeza en HQ44 calibradas se empata con Q5_K_M (p = 0,88 y 0,54).
+- **El refinado GPTQ dentro de la rejilla** (`qwen35_refine` de Héctor, 8.192 tokens) no movió
+  nada (p de 0,8 a 1): elige códigos con las escalas que ya puso el conversor. La importancia,
+  que elige las escalas, sí.
+- `todo=hq8k` es el único sin pérdida y supera a Q6_K (p < 0,001 en los dos corpus).
+
