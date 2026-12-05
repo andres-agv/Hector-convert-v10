@@ -1,0 +1,74 @@
+# Héctor convert v10
+
+Conversor de modelos a HNFv10, el formato que carga el motor
+[Héctor](https://github.com/andres-agv/Hector-engine-v1.1). Lee checkpoints de Hugging Face
+(safetensors), cuantiza cada grupo de matrices al escalón que se le pide y escribe un
+contenedor con los pesos, el tokenizer, la configuración, la plantilla del chat y, si se
+pide, la torre visual. Lo que describe al modelo va en el fichero: el motor lo lee, no lo
+lleva escrito.
+
+## Qué convierte
+
+| Familia | `model_type` | Notas |
+|---|---|---|
+| Gemma 4 | cualquier otro | MoE 26B (`text_config.enable_moe_block`) y densos E2B y E4B, con su torre visual |
+| Qwen3.5 / 3.6 | `qwen3_5`, `qwen3_5_moe` | densos y MoE (35B-A3B), con `--vision` |
+| Qwen4 MoE | `qwen4_moe` | hyper-connections, PLE de n-gramas y su tabla, indexador QSA |
+
+Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le
+falta una pieza no se convierte.
+
+## Compilar
+
+```bash
+cargo build --release
+```
+
+Deja `target/release/hnf10` (el conversor) y `target/release/escalones` (curva de tamaño y
+error de los formatos sobre pesos reales).
+
+## Uso
+
+```bash
+target/release/hnf10 convert --model <checkpoint/> --out modelo.v10.hnf [opciones]
+target/release/hnf10 info modelo.v10.hnf
+target/release/hnf10 verify modelo.v10.hnf
+```
+
+En las familias Qwen el formato se elige por grupos con `--escalones grupo=escalón,…`:
+
+| Grupo | Qué es | Escalones |
+|---|---|---|
+| `emb`, `head` | embedding y cabeza | `fp16`, `hq8k`, `hq52`, `hq44` |
+| `attn`, `lin`, `mlp` | atención, DeltaNet y MLP (o experto compartido) | ídem |
+| `experts` | expertos del MoE | `fp16`, `hq44` |
+| `ple` | tabla de n-gramas del Qwen4 | `fp16`, `q8`, `iq4nl` (bloques de 32) |
+| `todo` | todos menos `experts` y `ple` | |
+
+Sin `--escalones`, todo en FP16. El Qwen4 35B-A3B en 34,7 GB:
+
+```bash
+target/release/hnf10 convert --model Qwen4-35B-A3B/ --out qwen4-35b-a3b.v10.hnf \
+    --escalones todo=hq8k,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
+```
+
+Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
+`--attention`, `--mlp`, `--importance`, `--like` para repetir la receta de otro HNF); ver
+`hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `compare` y,
+para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
+
+## Documentación
+
+- [docs/HNFV10.md](docs/HNFV10.md): el contenedor (cabecera, componentes, tensores, hashes,
+  procedencia y propiedades, entre ellas las marcas del chat).
+- [docs/HQS_FORMATOS.md](docs/HQS_FORMATOS.md): los formatos de cuantización y cuáles valen.
+
+## Pruebas
+
+```bash
+cargo test --release
+```
+
+## Licencia
+
+MIT. Ver [LICENSE](LICENSE).
