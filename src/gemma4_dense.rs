@@ -194,6 +194,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     if let Some(t) = &tower { config = append_vision(&config, &t.hints)?; }
     let tokenizer = crate::htf::build_htf(o.model)?;
     ensure!(tokenizer.len() > 64, "falta el tokenizer");
+    // Pendiente: las marcas del chat (`chat_*`, docs/HNFV10.md §10), que la familia Qwen ya
+    // escribe (`qwen35::chat_marks`). El motor formatea Gemma con su formateador propio.
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();
     let base_id = crate::base_id::compute(o.model)?;
 

@@ -57,6 +57,19 @@ Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedd
 `hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `compare` y,
 para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
 
+## Añadir una familia
+
+Lo que tiene que llevar la conversión de una familia nueva para que el HNF quede completo:
+
+1. **Nombres**: cada tensor del checkpoint con su nombre canónico, y una lista de los que se
+   dejan fuera a propósito; cualquier otro, error.
+2. **Recuento**: cuántos tensores tiene que haber según la configuración, y qué trae cada capa.
+3. **Configuración**: lo que el motor necesita y no se ve en los tensores, como propiedades.
+4. **Tokenizer y plantilla**: el HTF y `chat_template.jinja` tal cual.
+5. **Marcas del chat** (`chat_*`, `docs/HNFV10.md` §10) comprobadas contra la plantilla. Sin
+   ellas el motor usa las de Qwen3.5. **Gemma 4 aún no las escribe** (pendiente).
+6. **Pruebas** del mapeo y del recuento, y la familia en la tabla de arriba.
+
 ## Documentación
 
 - [docs/HNFV10.md](docs/HNFV10.md): el contenedor (cabecera, componentes, tensores, hashes,

@@ -49,6 +49,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let expected = crate::hints::TextModelConfigBin::from_json(&plan.text).to_bytes();
     ensure!(config.get(text_offset..text_offset + 128) == Some(&expected[..]), "la configuración binaria no coincide con el plan");
     let softcap = plan.text["final_logit_softcapping"].as_f64().context("falta final_logit_softcapping en el plan")?;
+    // Pendiente: las marcas del chat (`chat_*`, docs/HNFV10.md §10), que la familia Qwen ya
+    // escribe (`qwen35::chat_marks`). El motor formatea Gemma con su formateador propio.
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();
     let base_id = crate::base_id::compute(o.model)?;
     let reader = SafetensorReader::from_folder(o.model)?;

@@ -192,6 +192,14 @@ Las escribe el conversor tras comprobar que la plantilla las usa:
 `chat_assistant_*` va tras `<|im_start|>assistant\n`, con presupuesto para pensar o sin él;
 `chat_system_*`, si está, es un turno `system` al principio de la conversación.
 
+**Pendiente: Gemma 4 no las escribe.** Ni la conversión del MoE (`src/convert.rs`) ni la de los
+densos (`src/gemma4_dense.rs`), ni la migración desde HNFv9: el motor formatea Gemma con su
+formateador propio, escrito a mano (`format_gemma4_chat`), con reglas que una lista de marcas no
+recoge todavía (no admite un `system` a mitad de conversación y lo funde con el primer turno).
+Una familia nueva que el motor vaya a formatear con su formato propio tiene que escribir sus
+marcas (ver `chat_marks` en `src/qwen35.rs`): sin ellas el motor usa las de Qwen3.5, que no
+serán las suyas.
+
 ## 11. Inventario de la configuración del 26B (2026-11-02)
 
 Héctor lee primero los hints binarios y después aplica encima el objeto `text` del JSON: no es
