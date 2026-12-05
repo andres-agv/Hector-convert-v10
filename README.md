@@ -45,8 +45,8 @@ En las familias Qwen el formato se elige por grupos con `--escalones grupo=escal
 | `ple` | tabla de n-gramas del Qwen4 | `fp16`, `q8`, `iq4nl` (bloques de 32) |
 | `todo` | todos menos `experts` y `ple` | |
 
-Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44 se cuantiza con la
-importancia por columna de cada matriz, que captura `scripts/importancia.py` con transformers
+Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44 o HQ52K se cuantiza
+con la importancia por columna de cada matriz, que captura `scripts/importancia.py` con transformers
 sobre unos textos de calibración (no los que se vayan a usar para evaluar). En el Qwen3.5 9B
 todo en HQ44 da de 2 a 4 puntos más de acierto con el mismo tamaño (docs/HNFV10.md §17).
 

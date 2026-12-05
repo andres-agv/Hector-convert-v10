@@ -502,6 +502,7 @@ código Python y documentación de Hex-core, ajenos a los dos corpus.
 | **la misma + importancia** | **6,79 GB** | **94,9 %** | **94,3 %** |
 | llama Q6_K | 7,46 GB | 95,9 % | 96,0 % |
 | `todo=hq8k,mlp=hq52` | 7,87 GB | 95,7 % | 97,4 % |
+| **la misma + importancia** | **7,87 GB** | **97,4 %** | **97,4 %** |
 | `todo=hq8k` | 9,53 GB | 99,0 % | 98,8 % |
 
 - **La importancia es lo que faltaba.** Sin ella el HQ44 se queda 2-3 puntos por debajo de los
@@ -512,5 +513,12 @@ código Python y documentación de Hex-core, ajenos a los dos corpus.
 - **El refinado GPTQ dentro de la rejilla** (`qwen35_refine` de Héctor, 8.192 tokens) no movió
   nada (p de 0,8 a 1): elige códigos con las escalas que ya puso el conversor. La importancia,
   que elige las escalas, sí.
+- **HQ52K con importancia** (2026-12-06): el paso de cada grupo de 8 se elige por error
+  ponderado, como en HQ44, con el mismo formato. Sube la HQ5 de 95,7 a 97,4 % en técnico
+  (p = 0,021) y la deja igual en narrativa; supera a Q6_K (p = 0,15 y 0,049) y a Q5_K_M
+  (p = 0,019 y 0,0007), y queda 1,5 puntos por debajo de `todo=hq8k`.
 - `todo=hq8k` es el único sin pérdida y supera a Q6_K (p < 0,001 en los dos corpus).
+- Escalones elegidos para el 9B: `todo=hq44` + importancia para 8 GB de VRAM y
+  `todo=hq8k,mlp=hq52` + importancia para 10-12 GB. Con 8k de contexto ocupan 6,6 y 8,6 GB de
+  VRAM medidos en una 4070 Ti; el embedding va en RAM.
 

@@ -70,18 +70,20 @@ pub struct Options<'a> {
     pub levels: Levels,
     /// Añade la torre visual como componente opcional, en FP16 y sin cuantizar.
     pub vision: bool,
-    /// Importancia por columna para lo que vaya en HQ44 (`scripts/importancia.py`): un
+    /// Importancia por columna para lo que vaya en HQ44 o HQ52K (`scripts/importancia.py`): un
     /// `<dir>/<nombre del peso en el checkpoint>.f32` por matriz, un f32 por columna de
-    /// entrada. Con ella, cada matriz HQ44 tiene que traer la suya; sin ella, importancia 1.
+    /// entrada. Con ella, cada una de esas matrices tiene que traer la suya; sin ella, HQ44 va
+    /// con importancia 1 y HQ52K con el paso del máximo de cada grupo, como siempre.
     /// Los expertos empaquetados de un MoE y el embedding (una tabla) van siempre sin ella.
     pub importance: Option<&'a Path>,
 }
 
-/// La importancia de una matriz que va en HQ44, o vacía si no se calibra.
+/// La importancia de una matriz que va en HQ44 o HQ52K, o vacía si no se calibra.
 fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     let Some(dir) = dir else { return Ok(Vec::new()) };
     // El embedding es una tabla: se leen sus filas enteras, no se multiplica por una entrada.
-    if t.dtype != crate::hqs::v4::DTYPE || t.shape.len() != 2 || t.canonical.ends_with("token_embedding.weight") {
+    let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52k";
+    if !calibrated || t.shape.len() != 2 || t.canonical.ends_with("token_embedding.weight") {
         return Ok(Vec::new());
     }
     let cols = t.shape[1];
@@ -450,7 +452,8 @@ fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) ->
             ensure!(values.par_iter().all(|v| v.is_finite()), "{}: valores no finitos", t.canonical);
             match t.dtype {
                 "hq8k" => w.write_all(&crate::hqs::quantize_hq8k(&values))?,
-                "hq52k" => w.write_all(&crate::hqs::quantize_hq52k(&values))?,
+                "hq52k" if imp.is_empty() => w.write_all(&crate::hqs::quantize_hq52k(&values))?,
+                "hq52k" => w.write_all(&crate::hqs::quantize_hq52k_weighted(&values, row, imp)?)?,
                 "q8_b32" | "iq4nl_b32" => w.write_all(&crate::hqs::b32::quantize(t.dtype, &values))?,
                 // Sin calibrar (`imp` vacía), importancia 1 en todas las columnas.
                 _ => w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?,

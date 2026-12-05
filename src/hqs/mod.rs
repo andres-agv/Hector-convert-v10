@@ -13,7 +13,7 @@ pub mod b32;
 pub use common::*;
 pub use grid_search::GridConfig;
 pub use compact::{quantize_hq31k, dequantize_hq31k, quantize_hq41k, quantize_hq51k,
-                  quantize_hq42k, dequantize_hq42k, quantize_hq52k, dequantize_hq52k,
+                  quantize_hq42k, dequantize_hq42k, quantize_hq52k, quantize_hq52k_weighted, dequantize_hq52k,
                   quantize_hq62k, dequantize_hq62k, hq31k_size, hq41k_size, hq42k_size, hq52k_size,
                   hq51k_size, hq62k_size, HQ31K_BLOCK_SIZE, HQ41K_BLOCK_SIZE,
                   HQ42K_BLOCK_SIZE, HQ51K_BLOCK_SIZE, HQ52K_BLOCK_SIZE, HQ62K_BLOCK_SIZE};

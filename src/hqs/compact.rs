@@ -182,6 +182,98 @@ fn dequantize_symmetric(data: &[u8], numel: usize, bits: u8) -> Vec<f32> {
     output
 }
 
+/// HQ52K con importancia por columna (`imp`, una por columna de `cols`). El formato es el mismo:
+/// solo cambia cómo se elige el paso de cada grupo de 8. En vez del que lleva el máximo al
+/// extremo, el de menor error ponderado por `imp·√(σ²+x²)` (σ² = 2·media(x²) del superbloque,
+/// la ponderación de HQ44 y de llama.cpp) entre 26 pasos de 0,6 a 1,1 veces ese y su ajuste por
+/// mínimos cuadrados; y al llevarlo a 5 bits sobre el paso del superbloque, el mejor de q-1, q
+/// y q+1.
+pub fn quantize_hq52k_weighted(data: &[f32], cols: usize, imp: &[f32]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(cols > 0 && cols % SUPER_BLOCK_SIZE == 0, "hq52k requires rows of whole 256-value blocks");
+    anyhow::ensure!(data.len() % cols == 0, "values are not a whole number of rows");
+    anyhow::ensure!(imp.len() == cols, "importance must have one value per column");
+    anyhow::ensure!(imp.iter().all(|v| v.is_finite() && *v >= 0.0), "importance must be finite and non-negative");
+    Ok(data.par_chunks(SUPER_BLOCK_SIZE).enumerate()
+        .flat_map_iter(|(i, chunk)| {
+            let block: &[f32; SUPER_BLOCK_SIZE] = chunk.try_into().unwrap();
+            let col = (i * SUPER_BLOCK_SIZE) % cols;
+            quantize_superblock_hq52k_weighted(block, &imp[col..col + SUPER_BLOCK_SIZE])
+        })
+        .collect())
+}
+
+fn quantize_superblock_hq52k_weighted(block: &[f32; SUPER_BLOCK_SIZE], imp: &[f32]) -> Vec<u8> {
+    const QN: f32 = 16.0;
+    const QP: f32 = 15.0;
+    let sigma2 = 2.0 * block.iter().map(|x| x * x).sum::<f32>() / SUPER_BLOCK_SIZE as f32;
+    let weight: Vec<f32> = block.iter().zip(imp).map(|(x, h)| h * (sigma2 + x * x).sqrt()).collect();
+    let code = |x: f32, s: f32| if s > EPS { (x / s).round().clamp(-QN, QP) } else { 0.0 };
+    let error = |g: usize, s: f32| -> f32 {
+        (0..GROUP_SIZE).map(|l| {
+            let k = g * GROUP_SIZE + l;
+            let e = block[k] - s * code(block[k], s);
+            weight[k] * e * e
+        }).sum()
+    };
+    let mut chosen = [0.0f32; NUM_GROUPS];
+    for g in 0..NUM_GROUPS {
+        let group = &block[g * GROUP_SIZE..(g + 1) * GROUP_SIZE];
+        let positive = group.iter().copied().fold(0.0f32, f32::max);
+        let negative = -group.iter().copied().fold(0.0f32, f32::min);
+        let s0 = (positive / QP).max(negative / QN);
+        if s0 <= EPS { continue; }
+        let (mut best, mut best_err) = (s0, error(g, s0));
+        for k in 0..26 {
+            let s = s0 * (0.6 + 0.02 * k as f32);
+            let e = error(g, s);
+            if e < best_err { best = s; best_err = e; }
+            // Con los códigos de este paso, el paso que minimiza el error ponderado.
+            let (mut num, mut den) = (0.0f32, 0.0f32);
+            for l in 0..GROUP_SIZE {
+                let k = g * GROUP_SIZE + l;
+                let q = code(block[k], s);
+                num += weight[k] * block[k] * q;
+                den += weight[k] * q * q;
+            }
+            if den > 0.0 && num > 0.0 {
+                let ls = num / den;
+                let e = error(g, ls);
+                if e < best_err { best = ls; best_err = e; }
+            }
+        }
+        chosen[g] = best;
+    }
+    let max_step = chosen.iter().copied().fold(0.0f32, f32::max);
+    let d_step_h = f16::from_f32(max_step);
+    let d_step = d_step_h.to_f32();
+    let mut q_steps = [0u8; NUM_GROUPS];
+    let mut steps = [0.0f32; NUM_GROUPS];
+    for g in 0..NUM_GROUPS {
+        if d_step <= EPS || chosen[g] <= EPS { continue; }
+        let q0 = ((chosen[g] / d_step) * 31.0).round().clamp(1.0, 31.0) as i32;
+        let (mut best_q, mut best_err) = (q0, f32::INFINITY);
+        for q in (q0 - 1).max(1)..=(q0 + 1).min(31) {
+            let e = error(g, d_step * q as f32 / 31.0);
+            if e < best_err { best_q = q; best_err = e; }
+        }
+        q_steps[g] = best_q as u8;
+        steps[g] = d_step * best_q as f32 / 31.0;
+    }
+    let mut output = vec![0u8; SYMMETRIC_HEADER_SIZE + SUPER_BLOCK_SIZE * 5 / 8];
+    output[0..2].copy_from_slice(&d_step_h.to_le_bytes());
+    pack_5bit(&q_steps, &mut output[4..SYMMETRIC_HEADER_SIZE]);
+    for g in 0..NUM_GROUPS {
+        let mut packed = 0u64;
+        for lane in 0..GROUP_SIZE {
+            let q = code(block[g * GROUP_SIZE + lane], steps[g]) as i16;
+            packed |= ((q + QN as i16) as u64 & 0x1f) << (lane * 5);
+        }
+        let offset = SYMMETRIC_HEADER_SIZE + g * 5;
+        for byte in 0..5 { output[offset + byte] = (packed >> (byte * 8)) as u8; }
+    }
+    output
+}
+
 pub fn quantize_hq42k(data: &[f32]) -> Vec<u8> { quantize_symmetric_internal(data, 4) }
 pub fn quantize_hq52k(data: &[f32]) -> Vec<u8> { quantize_symmetric_internal(data, 5) }
 pub fn dequantize_hq42k(data: &[u8], numel: usize) -> Vec<f32> { dequantize_symmetric(data, numel, 4) }
@@ -625,6 +717,28 @@ pub fn hq62k_size(numel: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hq52k_with_importance_keeps_the_format_and_follows_the_weights() {
+        let cols = 512;
+        let values: Vec<f32> = (0..cols * 4).map(|i| ((i as f32 * 0.37).sin() * 0.02) + if i % 61 == 0 { 0.09 } else { 0.0 }).collect();
+        let weighted_error = |imp: &[f32], back: &[f32]| -> f64 {
+            values.iter().zip(back).enumerate().map(|(i, (x, y))| imp[i % cols] as f64 * ((x - y) as f64).powi(2)).sum()
+        };
+        let plain = dequantize_hq52k(&quantize_hq52k(&values), values.len());
+        // Mismo formato: lo lee el mismo decodificador, con el mismo tamaño.
+        let ones = vec![1.0f32; cols];
+        let flat = quantize_hq52k_weighted(&values, cols, &ones).unwrap();
+        assert_eq!(flat.len(), quantize_hq52k(&values).len());
+        let back = dequantize_hq52k(&flat, values.len());
+        assert!(weighted_error(&ones, &back) <= weighted_error(&ones, &plain));
+        // Con importancia en unas columnas, el error en ellas baja frente al de siempre.
+        let imp: Vec<f32> = (0..cols).map(|c| if c % 8 == 3 { 100.0 } else { 1.0 }).collect();
+        let back = dequantize_hq52k(&quantize_hq52k_weighted(&values, cols, &imp).unwrap(), values.len());
+        assert!(weighted_error(&imp, &back) < weighted_error(&imp, &plain));
+        assert!(quantize_hq52k_weighted(&values, cols, &ones[..128]).is_err());
+        assert!(quantize_hq52k_weighted(&values, 100, &[]).is_err());
+    }
 
     #[test]
     fn symmetric_layout_and_roundtrip_are_finite() {
