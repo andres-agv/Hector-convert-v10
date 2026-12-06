@@ -552,7 +552,7 @@ Propiedades de la configuración (componente 3), además de las marcas del chat 
 | clave | klein 4B | qué es |
 |---|---|---|
 | `image_family` | `flux2` | familia del generador |
-| `text_hidden_layers`, `text_max_tokens` | `9,18,27`, 512 | capas del codificador que se concatenan y tokens del prompt con relleno (del pipeline) |
+| `text_hidden_layers`, `text_max_tokens`, `text_pad_token_id` | `9,18,27`, 512, 151643 | capas del codificador que se concatenan, tokens del prompt con relleno (del pipeline) y el token de relleno (`pad_token` del tokenizer), que también entra al DiT |
 | `dit_double_layers`, `dit_single_layers` | 5, 20 | bloques |
 | `dit_heads`, `dit_head_dim`, `dit_mlp_hidden` | 24, 128, 9216 | |
 | `dit_in_channels`, `dit_context_dim`, `dit_time_channels` | 128, 7680, 256 | |

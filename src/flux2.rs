@@ -266,6 +266,19 @@ fn tokenizer(model: &Path) -> Result<Vec<u8>> {
     built
 }
 
+/// El id del token de relleno del prompt (`pad_token` de `tokenizer_config.json`), buscado entre
+/// los tokens añadidos de `tokenizer.json`. El pipeline rellena con él hasta 512 y esos rellenos
+/// también entran al DiT, así que el motor tiene que usar el mismo.
+fn pad_token_id(model: &Path) -> Result<i64> {
+    let config = read_json(&model.join("tokenizer/tokenizer_config.json"))?;
+    let pad = config["pad_token"].as_str().or_else(|| config["pad_token"]["content"].as_str()).context("falta pad_token")?;
+    let tokenizer = read_json(&model.join("tokenizer/tokenizer.json"))?;
+    let added = tokenizer["added_tokens"].as_array().context("tokenizer.json sin added_tokens")?;
+    added.iter().find(|t| t["content"] == pad).and_then(|t| t["id"].as_i64())
+        .or_else(|| tokenizer["model"]["vocab"][pad].as_i64())
+        .with_context(|| format!("el token de relleno {pad} no está en el tokenizer"))
+}
+
 fn read_json(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).with_context(|| format!("falta {}", path.display()))?)
         .with_context(|| format!("{} no es JSON", path.display()))
@@ -407,6 +420,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         ("image_family", Value::Str("flux2".into())),
         ("text_hidden_layers", Value::Str(TEXT_LAYERS.map(|l| l.to_string()).join(","))),
         ("text_max_tokens", Value::Int(TEXT_MAX_TOKENS)),
+        ("text_pad_token_id", Value::Int(pad_token_id(o.model)?)),
         ("dit_double_layers", Value::Int(doubles as i64)),
         ("dit_single_layers", Value::Int(singles as i64)),
         ("dit_heads", Value::Int(heads as i64)),
