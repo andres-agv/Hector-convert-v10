@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenera el HNF canónico de Gemma 4 26B MoE (texto HQ8K + expertos HQ44 refinados con GPTQ
+# Regenera el HNF canónico de Gemma 4 26B MoE (texto HQ8 + expertos HQ44 refinados con GPTQ
 # en Héctor + visión FP16) desde el checkpoint original, y lo compara con el canónico.
 #
 # uso: scripts/regenerar-26b.sh checkpoint/ entradas/ trabajo/ salida.v10.hnf [canonico.v10.hnf]

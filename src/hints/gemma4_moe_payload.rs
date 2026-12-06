@@ -78,7 +78,7 @@ pub fn encode_rows_with_importance(layout: &MatrixLayout, rows: &[f32], importan
             }
         }
         Storage::Hq8 => {
-            bytes = crate::hqs::quantize_hq8k(rows);
+            bytes = crate::hqs::quantize_hq8(rows);
         }
         Storage::Hq44 => {
             bytes = crate::hqs::v4::quantize(rows, physical, importance)?;

@@ -165,7 +165,7 @@ impl ModelMapper for Qwen2Mapper {
         
         // lm_head en HQ5K (no FP16): en modelos sin embeddings atados es la
         // matriz más grande del fichero (vocab × hidden). En un 8B son 1.16 GB
-        // en FP16 frente a 0.45 en HQ5.1K — la diferencia entre caber en 8 GB
+        // en FP16 frente a 0.45 en HQ5.1 — la diferencia entre caber en 8 GB
         // de VRAM o no. Es lo que hace llama.cpp (Q6_K para la capa de salida).
         if self.re_lm_head.is_match(name) {
             return Some(TensorMapping::new(

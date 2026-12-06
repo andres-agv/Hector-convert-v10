@@ -19,11 +19,11 @@ pub const DESCRIPTOR_MASK_ALL: u32 = (1 << (1 - 1)) | (1 << (2 - 1)) | (1 << (3 
 pub enum Storage { Fp16, Bf16, Fp32, Hq44, Hq8 }
 impl Storage {
     pub fn code(self) -> u32 { match self {Self::Fp16=>0,Self::Bf16=>1,Self::Fp32=>2,Self::Hq44=>3,Self::Hq8=>4} }
-    /// Descriptor layout field: 0 floating point, 1 HQ44, 2 HQ8K.
+    /// Descriptor layout field: 0 floating point, 1 HQ44, 2 HQ8.
     pub fn layout(self) -> u32 { match self {Self::Hq44=>1,Self::Hq8=>2,_=>0} }
     fn row_bytes(self, cols: u32) -> u64 {
         match self {Self::Fp16|Self::Bf16=>cols as u64*2,Self::Fp32=>cols as u64*4,Self::Hq44=>cols as u64/256*152,
-            Self::Hq8=>cols as u64/256*crate::hqs::HQ8K_BLOCK_SIZE as u64}
+            Self::Hq8=>cols as u64/256*crate::hqs::HQ8_BLOCK_SIZE as u64}
     }
 }
 fn u32_at(b: &mut [u8], o: usize, v: u32) {b[o..o+4].copy_from_slice(&v.to_le_bytes());}
@@ -54,7 +54,7 @@ impl MatrixLayout {
         ensure!(role != 1 || rows % 2 == 0, "gate_up requires equal gate/up halves");
         ensure!(role != 3 || experts == 1, "shared down must have one matrix");
         // Los kernels MoE del motor solo leen expertos FP16 o HQ44.
-        ensure!(storage != Storage::Hq8 || role == 3, "HQ8K is only for the shared down");
+        ensure!(storage != Storage::Hq8 || role == 3, "HQ8 is only for the shared down");
         let physical_cols = logical_cols.checked_add(255).context("padding overflow")? / 256 * 256;
         let row_bytes = storage.row_bytes(physical_cols);
         let expert_stride = row_bytes.checked_mul(rows as u64).context("expert stride overflow")?;

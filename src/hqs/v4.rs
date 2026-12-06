@@ -1,4 +1,4 @@
-//! HQS v4 (`hq44k_g16`): bloques afines de 16 pesos con escala y mínimo por grupo.
+//! HQS v4 (`hq44`): bloques afines de 16 pesos con escala y mínimo por grupo.
 //!
 //! Superbloque de 256 pesos, 152 bytes:
 //! - `[0..2]` d y `[2..4]` dmin, FP16 little-endian.
@@ -19,7 +19,7 @@ use anyhow::{ensure, Result};
 use half::f16;
 use rayon::prelude::*;
 
-pub const DTYPE: &str = "hq44k_g16";
+pub const DTYPE: &str = "hq44";
 pub const BLOCK_BYTES: usize = 152;
 const HEADER_BYTES: usize = 24;
 const GROUP: usize = 16;
@@ -124,7 +124,7 @@ fn encode_block(x: &[f32], h: &[f32], out: &mut [u8]) {
 /// Cuantiza una matriz fila a fila (`values.len()` múltiplo de `cols`, `cols` de 256).
 /// `importance` tiene una entrada por columna, o está vacía para usar 1.
 pub fn quantize(values: &[f32], cols: usize, importance: &[f32]) -> Result<Vec<u8>> {
-    ensure!(cols > 0 && cols % 256 == 0, "hq44k requires rows of whole 256-value blocks");
+    ensure!(cols > 0 && cols % 256 == 0, "hq44 requires rows of whole 256-value blocks");
     ensure!(values.len() % cols == 0, "values are not a whole number of rows");
     ensure!(importance.is_empty() || importance.len() == cols, "importance must have one value per column");
     ensure!(importance.iter().all(|v| v.is_finite() && *v >= 0.0), "importance must be finite and non-negative");
@@ -141,7 +141,7 @@ pub fn quantize(values: &[f32], cols: usize, importance: &[f32]) -> Result<Vec<u
 
 /// Decodificador de referencia, el mismo cálculo que el kernel de dequant.
 pub fn dequantize(bytes: &[u8], count: usize) -> Result<Vec<f32>> {
-    ensure!(count % 256 == 0 && bytes.len() == count / 256 * BLOCK_BYTES, "hq44k size mismatch");
+    ensure!(count % 256 == 0 && bytes.len() == count / 256 * BLOCK_BYTES, "hq44 size mismatch");
     let mut out = vec![0f32; count];
     for (b, dst) in bytes.chunks_exact(BLOCK_BYTES).zip(out.chunks_exact_mut(256)) {
         let d = f16::from_le_bytes([b[0], b[1]]).to_f32();

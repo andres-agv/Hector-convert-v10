@@ -1,4 +1,4 @@
-//! HQS x.3 (hq43k_g16 / hq53k_g16): códec de GPT, copiado tal cual de helios-convert-hqs-vx3
+//! HQS x.3 (hq43_g16 / hq53_g16): códec de GPT, copiado tal cual de helios-convert-hqs-vx3
 //! (28/09/2026). Lo usa hqs_v4_convert para la atención y el embedding; su salida coincide
 //! byte a byte con la del HNF v4 validado.
 //! Experimental x.3 codec. Group size is part of the dtype; no production IDs.
@@ -16,7 +16,7 @@ impl Format {
     }
     pub fn header(self) -> usize { (2 + 256 / self.group * 5 / 8 + 3) / 4 * 4 }
     pub fn block_bytes(self) -> usize { self.header() + self.bits * 32 }
-    pub fn dtype(self) -> String { format!("hq{}3k_g{}", self.bits, self.group) }
+    pub fn dtype(self) -> String { format!("hq{}3_g{}", self.bits, self.group) }
     pub fn quantize(self, values: &[f32]) -> Result<Vec<u8>> {
         ensure!(values.iter().all(|x| x.is_finite()), "non-finite weights");
         let blocks = (values.len() + 255) / 256;

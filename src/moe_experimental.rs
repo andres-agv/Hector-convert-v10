@@ -74,26 +74,26 @@ pub fn make_plan_with(model: &Path, dense_format: DenseFormat) -> Result<Plan> {
         let mut physical = info.shape.clone();
         let dtype = if name == "token_embedding.weight" {
             ensure!(physical.len()==2 && physical[1]%256==0, "shared embedding requires aligned rows");
-            if dense_format == DenseFormat::Hq8 {"hq8k"} else {"hq52k"}
+            if dense_format == DenseFormat::Hq8 {"hq8"} else {"hq52"}
         } else if name.contains(".moe.router.") || physical.len()==1 {"fp16"}
         else if dense_format != DenseFormat::Hq44 && dense(&name) {
             ensure!(physical.len()==2, "dense format expects a matrix");
             // GM4X v2 redondea a 256 columnas en todos los storages, también FP16.
             let last = physical.last_mut().unwrap();
             *last = last.checked_add(255).context("padding overflow")?/256*256;
-            if dense_format == DenseFormat::Hq8 {"hq8k"} else {"fp16"}
+            if dense_format == DenseFormat::Hq8 {"hq8"} else {"fp16"}
         }
         else {
             ensure!(physical.len()==2 || (physical.len()==3 && name.contains(".moe.experts.")), "unexpected matrix rank");
             let last = physical.last_mut().unwrap();
             *last = last.checked_add(255).context("padding overflow")?/256*256;
-            "hq44k_g16"
+            "hq44"
         };
         let count = physical.iter().try_fold(1u64,|a,b| a.checked_mul(*b as u64)).context("numel overflow")?;
         let bytes = match dtype {
             "fp16"=>count.checked_mul(2),
-            "hq52k"=> (count/256).checked_mul(crate::hqs::HQ52K_BLOCK_SIZE as u64),
-            "hq8k"=> (count/256).checked_mul(crate::hqs::HQ8K_BLOCK_SIZE as u64),
+            "hq52"=> (count/256).checked_mul(crate::hqs::HQ52_BLOCK_SIZE as u64),
+            "hq8"=> (count/256).checked_mul(crate::hqs::HQ8_BLOCK_SIZE as u64),
             _=>(count/256).checked_mul(crate::hqs::v4::BLOCK_BYTES as u64),
         }.context("tensor byte overflow")?;
         tensors.push(PlannedTensor {source:source.into(),canonical:format!("text.{name}"),source_dtype:info.dtype.clone(),
@@ -150,7 +150,7 @@ pub fn emit_tensor(writer: &mut dyn Write, tensor: &PlannedTensor, raw: &[u8], b
 pub fn emit_tensor_with_importance(writer: &mut dyn Write, tensor: &PlannedTensor, raw: &[u8], batch_rows: usize,
                                    importance: Option<&[f32]>) -> Result<()> {
     ensure!(batch_rows > 0 && batch_rows <= 4096, "invalid row batch");
-    ensure!(importance.is_none() || (tensor.dtype=="hq44k_g16" && tensor.physical_shape.len()==3),
+    ensure!(importance.is_none() || (tensor.dtype=="hq44" && tensor.physical_shape.len()==3),
         "importance only applies to rank-three HQ44 experts");
     let count = tensor.logical_shape.iter().product::<usize>();
     let source_width = if tensor.source_dtype=="F32" {4} else {2};
@@ -199,13 +199,13 @@ pub fn emit_tensor_with_importance(writer: &mut dyn Write, tensor: &PlannedTenso
             values[row*physical+col]=source_value(raw,&tensor.source_dtype,(first+row)*logical+col);
         }}
         ensure!(values.iter().all(|v|v.is_finite()),"nonfinite source matrix");
-        let encoded=if tensor.dtype=="hq8k" {
-            let bytes=crate::hqs::quantize_hq8k(&values);
-            ensure!(crate::hqs::dequantize_hq8k(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ8K nonfinite result");
+        let encoded=if tensor.dtype=="hq8" {
+            let bytes=crate::hqs::quantize_hq8(&values);
+            ensure!(crate::hqs::dequantize_hq8(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ8 nonfinite result");
             bytes
-        } else if tensor.dtype=="hq52k" {
-            let bytes=crate::hqs::quantize_hq52k(&values);
-            ensure!(crate::hqs::dequantize_hq52k(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ52 nonfinite result");
+        } else if tensor.dtype=="hq52" {
+            let bytes=crate::hqs::quantize_hq52(&values);
+            ensure!(crate::hqs::dequantize_hq52(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ52 nonfinite result");
             bytes
         } else {
             let expert=first/expert_rows;
@@ -228,7 +228,7 @@ mod tests {
         let raw: Vec<u8> = values.iter().flat_map(|v| bf16::from_f32(*v).to_le_bytes()).collect();
         let exact: Vec<f32> = values.iter().map(|v| bf16::from_f32(*v).to_f32()).collect();
         let tensor = PlannedTensor {source:"s".into(),canonical:"text.layer0.moe.experts.down.weight".into(),source_dtype:"BF16".into(),
-            logical_shape:vec![experts,rows,cols],physical_shape:vec![experts,rows,cols],dtype:"hq44k_g16".into(),bytes:0};
+            logical_shape:vec![experts,rows,cols],physical_shape:vec![experts,rows,cols],dtype:"hq44".into(),bytes:0};
         let mut importance = vec![1.0f32; experts*cols];
         for c in 0..cols { importance[cols+c] = 1.0 + (c % 7) as f32 * 3.0; }
         let mut by_three = Vec::new();

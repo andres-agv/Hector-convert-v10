@@ -5,13 +5,18 @@ Unsloth UD-Q4_K_M. Error: L2 relativo de los pesos frente al BF16 original, en s
 tensores (atención q y o, down de la MLP compartida, gate/up y down de expertos, filas
 del embedding), con el relleno a 256 de GM4X.
 
+**Nombres.** Desde el 2026-12-06 los formatos se llaman sin K: `hq44`, `hq52`, `hq8`… La K
+venía de v9.1, imitaba a las K-quants de llama.cpp y solo decía «superbloque de 256», que lo
+son todos. Los HNF de antes escriben `hq44k_g16`, `hq52k`, `hq8k`: el motor y este conversor
+los leen como los de hoy, y `--escalones` y `--like` aceptan también los nombres con K.
+
 ## Escalones vigentes
 
 | Escalón | Formato | Bytes/256 | Bits/peso | Error | Equivalente llama.cpp |
 |---|---|---:|---:|---:|---|
-| 4 bits | HQ44 (`hq44k_g16`, HQS v4) | 152 | 4,75 | ~6 % | Q4_K: 7,1 % con matriz de importancia |
-| 5 bits | HQ52K | 184 | 5,75 | 3,46 % | Q5_1: 3,5 % |
-| 8 bits | **HQ8K**, nuevo | 272 | 8,50 | 0,56 % | Q8_0: 0,555 % |
+| 4 bits | HQ44 (`hq44`, HQS v4) | 152 | 4,75 | ~6 % | Q4_K: 7,1 % con matriz de importancia |
+| 5 bits | HQ52 | 184 | 5,75 | 3,46 % | Q5_1: 3,5 % |
+| 8 bits | **HQ8**, nuevo | 272 | 8,50 | 0,56 % | Q8_0: 0,555 % |
 | Sin pérdida | FP16 | 512 | 16 | 0 % para valores BF16 | — |
 
 En el modelo entero, los expertos HQ44 rinden igual que los de Unsloth a igual tamaño:
@@ -19,7 +24,7 @@ KL frente al original de 0,544 los nuestros y 0,541 los suyos, con la parte dens
 cuantizar en ambos. El error no venía del formato sino del reparto: atención y MLP
 compartida son pequeñas y muy sensibles, y no deben bajar de 8 bits.
 
-## HQ8K
+## HQ8
 
 `src/hqs/hq8.rs`. Superbloque de 256 pesos, 272 bytes, alineado a 16:
 
@@ -40,13 +45,13 @@ atención, MLP compartida y embedding en el HNF final del 26B. Texto de la revis
 
 ## Descartados
 
-- **HQ6.2K** (2026-11-02): cada grupo de 8 pesos lleva escala y mínimo de 8 bits, que
+- **HQ6.2** (2026-11-02): cada grupo de 8 pesos lleva escala y mínimo de 8 bits, que
   son 2 bits/peso de metadatos, y solo deja 6 bits para el código. Da 1,11 % con 8,25
-  bits, el doble que HQ8K. `--embedding-hq62` ya falla con un mensaje; el decodificador
-  se conserva para leer HNF antiguos. Si hiciera falta un escalón de 6 bits, HQ52K con
+  bits, el doble que HQ8. `--embedding-hq62` ya falla con un mensaje; el decodificador
+  se conserva para leer HNF antiguos. Si hiciera falta un escalón de 6 bits, HQ52 con
   un bit más da 1,79 % con 6,75 bits.
 
 ## Sin revisar
 
-HQ31K, HQ41K, HQ51K, HQ42K y las variantes x.3 (`hqN3k_gG`) no se han medido en esta
+HQ31, HQ41, HQ51, HQ42 y las variantes x.3 (`hqN3_gG`) no se han medido en esta
 revisión. Antes de retirarlos, comprobar qué HNF en uso los contienen.

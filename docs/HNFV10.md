@@ -112,7 +112,7 @@ Cada entrada (128 bytes):
 | nombre canónico | cadena |
 | componente | u32 |
 | capa | i32, −1 si no es de una capa |
-| dtype | cadena (`hq44k_g16`, `hq8k`, `fp16`…) |
+| dtype | cadena (`hq44`, `hq8`, `fp16`…; antes del 2026-12-06, con K: `hq44k_g16`, `hq8k`, que los lectores aceptan) |
 | rango | u32 |
 | forma física | u64[4] |
 | columnas lógicas de la última dimensión | u64 (relleno de GM4X) |
@@ -347,9 +347,9 @@ Pendiente:
 ## 16. Gemma 4 densa: E4B (2026-11-03)
 
 `hnf10 convert --model gemma-4-E4B-it/ --out salida.v10.hnf --vision` reconoce que no es MoE y usa
-la conversión densa (`src/gemma4_dense.rs`). Su único perfil por ahora, el compacto, pone en HQ8K
+la conversión densa (`src/gemma4_dense.rs`). Su único perfil por ahora, el compacto, pone en HQ8
 toda matriz con columnas múltiplo de 256: atención, MLP, embedding, la tabla PLE (262144 × 10752)
-y sus proyecciones. Las normas y los escalares van en FP16. HQ8K sustituye al HQ62K con el que se
+y sus proyecciones. Las normas y los escalares van en FP16. HQ8 sustituye al HQ62 con el que se
 convertía el E4B en el v9.1. La torre visual va en el mismo paso (`vision::Tower`, la misma pieza
 que `add-vision`). Sus clamps aprendidos son escalares y se guardan como `[1]`, porque HNFv10 no
 admite rango 0. El audio todavía no se convierte: el motor no tiene adaptador de audio para el E4B.
@@ -363,7 +363,7 @@ admite rango 0. El audio todavía no se convierte: el motor no tiene adaptador d
 
 ### Formato por pieza y calibración (2026-11-04)
 
-`--ple hq44|hq52|hq8k` elige el formato de la tabla PLE aparte del perfil, e `--importance <dir>`
+`--ple hq44|hq52|hq8` elige el formato de la tabla PLE aparte del perfil, e `--importance <dir>`
 vale ya en el denso: toma la importancia por columna de cada `mlp.down` de `<dir>/<canónico>.f32`
 —la convención del v9.1, con sus `data/hqs_v4/importance-down-e4b`—, comprueba que trae un f32 por
 columna y la anota en la propiedad `calibration`. Sin `--importance`, el HQ44 va con importancia 1
@@ -375,8 +375,8 @@ dos lados ven contextos distintos y la medida no vale (README del banco, regla 3
 
 | E4B | Tamaño | Coincide con el oficial | McNemar |
 |---|---:|---:|---|
-| v9.1 HQS v4 (hq53k + MLP HQ44) | 5,14 GB | 85,2 % | — |
-| compacto (HQ8K + MLP y PLE HQ44) | 5,47 GB | 89,8 % | p = 3,2e-07 frente al v9.1 |
+| v9.1 HQS v4 (hq53 + MLP HQ44) | 5,14 GB | 85,2 % | — |
+| compacto (HQ8 + MLP y PLE HQ44) | 5,47 GB | 89,8 % | p = 3,2e-07 frente al v9.1 |
 | compacto con la PLE en HQ52 | 5,82 GB | 90,4 % | p = 0,064 frente al compacto, no concluyente |
 | **compacto + importancia** | **5,47 GB** | **91,8 %** | **p = 0,0027 frente al compacto** |
 
@@ -391,14 +391,14 @@ E4B se calibró con sus primeros 2.600 caracteres (`data/hqs_v4/README.md` del v
 
 ### Reparto por pieza, y dos varas que no sirven (2026-11-04)
 
-`--embedding` y `--atencion` bajan a HQ52K las piezas que el perfil deja en HQ8K. Medido con el
+`--embedding` y `--atencion` bajan a HQ52 las piezas que el perfil deja en HQ8. Medido con el
 mismo banco (1.505 posiciones, árbitro oficial), partiendo del compacto calibrado:
 
 | cambio | texto | total | acierto | McNemar frente al calibrado |
 |---|---:|---:|---:|---|
 | ninguno (compacto + importancia) | 5,12 GB | 5,46 GB | 91,8 % | — |
-| embedding a HQ52K | 4,89 GB | 5,23 GB | 91,5 % | p = 0,18, **no concluyente** |
-| atención a HQ52K | 4,93 GB | 5,27 GB | 88,6 % | p = 2,8e-07 |
+| embedding a HQ52 | 4,89 GB | 5,23 GB | 91,5 % | p = 0,18, **no concluyente** |
+| atención a HQ52 | 4,93 GB | 5,27 GB | 88,6 % | p = 2,8e-07 |
 | las dos | 4,67 GB | 5,01 GB | 89,0 % | p = 4,3e-06 |
 
 **El embedding aguanta el recorte y la atención no.** 0,23 GB por 0,3 puntos que no se sostienen,
@@ -410,11 +410,11 @@ MLP compartida no bajan de 8 bits— y explica el salto del v9.1 al compacto.
 Sus pesos dequantizados con `gguf.dequantize`, pasados a safetensors y convertidos con el perfil q8,
 corren en Héctor y se miden con el mismo árbitro: así se mide **su cuantización** sin heredar su
 inferencia, que en Gemma 4 pierde un 12 % ya sin cuantizar (README de `quant_bench`). Encima lleva
-nuestro HQ8K (0,56 %), que le perjudica poco y en su contra.
+nuestro HQ8 (0,56 %), que le perjudica poco y en su contra.
 
 | modelo | texto | visión | total | acierto |
 |---|---:|---:|---:|---:|
-| HQS compacto, atención y embedding HQ52K | 4,67 GB | 0,34 GB | **5,01 GB** | **89,0 %** |
+| HQS compacto, atención y embedding HQ52 | 4,67 GB | 0,34 GB | **5,01 GB** | **89,0 %** |
 | Q4_K_M + `mmproj-F16` | 4,98 GB | 0,99 GB | 5,97 GB | 86,1 % |
 
 A igual presupuesto de texto les saca 2,9 puntos (p = 0,0030; por corpus, narrativa p = 0,059 y
@@ -425,15 +425,15 @@ tabla PLE, Q6_K en las capas de los extremos, y la torre visual sin cuantizar.
 #### El L2 de los pesos no predice la calidad
 
 `src/bin/escalones.rs` saca la curva tamaño/error sobre pesos reales. Reproduce la tabla de
-`HQS_FORMATOS.md` y añade HQ31K, que estaba sin medir:
+`HQS_FORMATOS.md` y añade HQ31, que estaba sin medir:
 
 | formato | bits/peso | error L2 |
 |---|---:|---:|
-| HQ31K | 4,25 | ~11,3 % |
+| HQ31 | 4,25 | ~11,3 % |
 | HQ44 | 4,75 | ~6,0 % |
-| HQ52K | 5,75 | ~3,5 % |
-| HQ62K | 8,25 | ~1,11 % |
-| HQ8K | 8,50 | ~0,56 % |
+| HQ52 | 5,75 | ~3,5 % |
+| HQ62 | 8,25 | ~1,11 % |
+| HQ8 | 8,50 | ~0,56 % |
 
 Dos razones para no usarla como guía del reparto. **El error es el mismo en todos los tensores**
 (6,0 % en la atención y 6,1 % en la tabla PLE con HQ44), así que no distingue la pieza sensible de
@@ -449,8 +449,8 @@ con `<bos>`), puntuadas por verosimilitud con `tools/quant_bench/logprob_secuenc
 | modelo | PIQA acc | acc_norm | acierto con el oficial |
 |---|---:|---:|---:|
 | HQS compacto + importancia | 76,17 % | 76,82 % | 91,8 % |
-| HQS compacto + importancia, embedding HQ52K | 76,22 % | 77,04 % | 91,5 % |
-| HQS compacto, atención y embedding HQ52K | 76,01 % | 76,71 % | 89,0 % |
+| HQS compacto + importancia, embedding HQ52 | 76,22 % | 77,04 % | 91,5 % |
+| HQS compacto, atención y embedding HQ52 | 76,01 % | 76,71 % | 89,0 % |
 | Q4_K_M de Unsloth | 76,28 % | 75,68 % | 86,1 % |
 | original en bf16, sin cuantizar (100 preg.) | 76,00 % | 78,00 % | — |
 
@@ -498,12 +498,12 @@ código Python y documentación de Hex-core, ajenos a los dos corpus.
 | **`todo=hq44` + importancia** | **5,33 GB** | **93,5 %** | **93,5 %** |
 | llama Q4_K_M | 5,68 GB | 91,8 % | 92,6 % |
 | llama Q5_K_M | 6,58 GB | 95,2 % | 94,9 % |
-| `todo=hq8k,mlp=hq44,head=hq44` | 6,79 GB | 93,5 % | 93,2 % |
+| `todo=hq8,mlp=hq44,head=hq44` | 6,79 GB | 93,5 % | 93,2 % |
 | **la misma + importancia** | **6,79 GB** | **94,9 %** | **94,3 %** |
 | llama Q6_K | 7,46 GB | 95,9 % | 96,0 % |
-| `todo=hq8k,mlp=hq52` | 7,87 GB | 95,7 % | 97,4 % |
+| `todo=hq8,mlp=hq52` | 7,87 GB | 95,7 % | 97,4 % |
 | **la misma + importancia** | **7,87 GB** | **97,4 %** | **97,4 %** |
-| `todo=hq8k` | 9,53 GB | 99,0 % | 98,8 % |
+| `todo=hq8` | 9,53 GB | 99,0 % | 98,8 % |
 
 - **La importancia es lo que faltaba.** Sin ella el HQ44 se queda 2-3 puntos por debajo de los
   GGUF de 4 bits (que llevan imatrix); con ella los pasa, sin que McNemar lo haga significativo
@@ -513,12 +513,12 @@ código Python y documentación de Hex-core, ajenos a los dos corpus.
 - **El refinado GPTQ dentro de la rejilla** (`qwen35_refine` de Héctor, 8.192 tokens) no movió
   nada (p de 0,8 a 1): elige códigos con las escalas que ya puso el conversor. La importancia,
   que elige las escalas, sí.
-- **HQ52K con importancia** (2026-12-06): el paso de cada grupo de 8 se elige por error
+- **HQ52 con importancia** (2026-12-06): el paso de cada grupo de 8 se elige por error
   ponderado, como en HQ44, con el mismo formato. Sube la HQ5 de 95,7 a 97,4 % en técnico
   (p = 0,021) y la deja igual en narrativa; supera a Q6_K (p = 0,15 y 0,049) y a Q5_K_M
-  (p = 0,019 y 0,0007), y queda 1,5 puntos por debajo de `todo=hq8k`.
-- `todo=hq8k` es el único sin pérdida y supera a Q6_K (p < 0,001 en los dos corpus).
+  (p = 0,019 y 0,0007), y queda 1,5 puntos por debajo de `todo=hq8`.
+- `todo=hq8` es el único sin pérdida y supera a Q6_K (p < 0,001 en los dos corpus).
 - Escalones elegidos para el 9B: `todo=hq44` + importancia para 8 GB de VRAM y
-  `todo=hq8k,mlp=hq52` + importancia para 10-12 GB. Con 8k de contexto ocupan 6,6 y 8,6 GB de
+  `todo=hq8,mlp=hq52` + importancia para 10-12 GB. Con 8k de contexto ocupan 6,6 y 8,6 GB de
   VRAM medidos en una 4070 Ti; el embedding va en RAM.
 

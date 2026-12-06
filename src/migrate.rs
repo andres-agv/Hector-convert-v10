@@ -131,7 +131,7 @@ pub fn migrate(from: &Path, to: &Path, template: Option<&Path>, commit: &str) ->
         let logical_last = source.and_then(|s| s["logical_shape"].as_array()?.last()?.as_u64()).unwrap_or(*shape.last().unwrap_or(&0));
         let experts = if name.contains(".moe.experts.") { u32::try_from(shape[0])? } else { 0 };
         md.tensors.push(Tensor {
-            name: name.into(), component: 1, layer: layer_of(name), dtype: t["dtype"].as_str().context("dtype")?.into(),
+            name: name.into(), component: 1, layer: layer_of(name), dtype: crate::metadata::canonical_dtype(t["dtype"].as_str().context("dtype")?),
             shape, logical_last, offset: offset + shift, size, experts,
             hash: xxh3_128(section(&data, offset, size)?),
             source: source.and_then(|s| s["source"].as_str()).unwrap_or("").into(),

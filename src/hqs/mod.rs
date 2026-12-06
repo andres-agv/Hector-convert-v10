@@ -12,28 +12,28 @@ pub mod b32;
 // Re-exports
 pub use common::*;
 pub use grid_search::GridConfig;
-pub use compact::{quantize_hq31k, dequantize_hq31k, quantize_hq41k, quantize_hq51k,
-                  quantize_hq42k, dequantize_hq42k, quantize_hq52k, quantize_hq52k_weighted, dequantize_hq52k,
-                  quantize_hq62k, dequantize_hq62k, hq31k_size, hq41k_size, hq42k_size, hq52k_size,
-                  hq51k_size, hq62k_size, HQ31K_BLOCK_SIZE, HQ41K_BLOCK_SIZE,
-                  HQ42K_BLOCK_SIZE, HQ51K_BLOCK_SIZE, HQ52K_BLOCK_SIZE, HQ62K_BLOCK_SIZE};
-pub use hq8::{quantize_hq8k, dequantize_hq8k, hq8k_size, HQ8K_BLOCK_SIZE};
+pub use compact::{quantize_hq31, dequantize_hq31, quantize_hq41, quantize_hq51,
+                  quantize_hq42, dequantize_hq42, quantize_hq52, quantize_hq52_weighted, dequantize_hq52,
+                  quantize_hq62, dequantize_hq62, hq31_size, hq41_size, hq42_size, hq52_size,
+                  hq51_size, hq62_size, HQ31_BLOCK_SIZE, HQ41_BLOCK_SIZE,
+                  HQ42_BLOCK_SIZE, HQ51_BLOCK_SIZE, HQ52_BLOCK_SIZE, HQ62_BLOCK_SIZE};
+pub use hq8::{quantize_hq8, dequantize_hq8, hq8_size, HQ8_BLOCK_SIZE};
 
 /// Formato de cuantización
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantFormat {
     FP16,
     HQ3K,
-    HQ31K,  // compacto (header 40B) — 4.25 bits/peso
-    HQ41K,  // v9.1.1: compacto (header 40B) — 5.25 bits/peso
-    HQ51K,  // v9.1.1: compacto (header 40B) — 6.25 bits/peso
+    HQ31,  // compacto (header 40B) — 4.25 bits/peso
+    HQ41,  // v9.1.1: compacto (header 40B) — 5.25 bits/peso
+    HQ51,  // v9.1.1: compacto (header 40B) — 6.25 bits/peso
     // DESCARTADO el 2026-11-02: 2 bits/peso de metadatos y 1,11 % de error frente al
-    // 0,56 % de HQ8K con casi los mismos bits. Solo se conserva para leer HNF antiguos
+    // 0,56 % de HQ8 con casi los mismos bits. Solo se conserva para leer HNF antiguos
     // y para el laboratorio; ninguna conversión nueva debe emitirlo.
-    HQ62K,  // 6-bit payload + metadata de 8 bits — 8.25 bpw
-    HQ42K,  // simétrico, metadata de paso a 5 bits — 4.75 bpw
-    HQ52K,  // simétrico, metadata de paso a 5 bits — 5.75 bpw
-    HQ8K,   // simétrico, códigos i8 y subescala u8 por cada 32 — 8.5 bpw (src/hqs/hq8.rs)
+    HQ62,  // 6-bit payload + metadata de 8 bits — 8.25 bpw
+    HQ42,  // simétrico, metadata de paso a 5 bits — 4.75 bpw
+    HQ52,  // simétrico, metadata de paso a 5 bits — 5.75 bpw
+    HQ8,   // simétrico, códigos i8 y subescala u8 por cada 32 — 8.5 bpw (src/hqs/hq8.rs)
 }
 
 impl QuantFormat {
@@ -45,15 +45,16 @@ impl QuantFormat {
             // 2026-08-01: ningun HNF los usaba y obligaban a implementar cada
             // mejora del cuantizador dos veces. Los nombres se conservan
             // apuntando al compacto para no romper lineas de comando: pedir
-            // --quant HQ4K produce ahora HQ4.1K.
-            "HQ4K" | "4BIT" => Some(Self::HQ41K),
-            "HQ5K" | "5BIT" => Some(Self::HQ51K),
-            "HQ31K" | "HQ3.1K" => Some(Self::HQ31K),
-            "HQ41K" | "HQ4.1K" => Some(Self::HQ41K),
-            "HQ51K" | "HQ5.1K" => Some(Self::HQ51K),
-            "HQ42K" | "HQ4.2K" => Some(Self::HQ42K),
-            "HQ52K" | "HQ5.2K" => Some(Self::HQ52K),
-            "HQ8K" | "HQ8" => Some(Self::HQ8K),
+            // --quant HQ4K produce ahora HQ4.1.
+            "HQ4K" | "4BIT" => Some(Self::HQ41),
+            "HQ5K" | "5BIT" => Some(Self::HQ51),
+            // Hasta el 2026-12-06 los nombres llevaban una K (HQ52K, HQ8K): se siguen aceptando.
+            "HQ31" | "HQ31K" | "HQ3.1" | "HQ3.1K" => Some(Self::HQ31),
+            "HQ41" | "HQ41K" | "HQ4.1" | "HQ4.1K" => Some(Self::HQ41),
+            "HQ51" | "HQ51K" | "HQ5.1" | "HQ5.1K" => Some(Self::HQ51),
+            "HQ42" | "HQ42K" | "HQ4.2" | "HQ4.2K" => Some(Self::HQ42),
+            "HQ52" | "HQ52K" | "HQ5.2" | "HQ5.2K" => Some(Self::HQ52),
+            "HQ8" | "HQ8K" => Some(Self::HQ8),
             _ => None,
         }
     }
@@ -65,13 +66,13 @@ impl QuantFormat {
         match self {
             Self::FP16 => 0x00,
             Self::HQ3K => 0x01,
-            Self::HQ41K => 0x04,
-            Self::HQ51K => 0x05,
-            Self::HQ31K => 0x06,
-            Self::HQ62K => 0x07,
-            Self::HQ42K => 0x08,
-            Self::HQ52K => 0x09,
-            Self::HQ8K => 0x0A,
+            Self::HQ41 => 0x04,
+            Self::HQ51 => 0x05,
+            Self::HQ31 => 0x06,
+            Self::HQ62 => 0x07,
+            Self::HQ42 => 0x08,
+            Self::HQ52 => 0x09,
+            Self::HQ8 => 0x0A,
         }
     }
 
@@ -79,13 +80,13 @@ impl QuantFormat {
         match self {
             Self::FP16 => 16,
             Self::HQ3K => 3,
-            Self::HQ31K => 3,
-            Self::HQ41K => 4,
-            Self::HQ51K => 5,
-            Self::HQ62K => 6,
-            Self::HQ42K => 4,
-            Self::HQ52K => 5,
-            Self::HQ8K => 8,
+            Self::HQ31 => 3,
+            Self::HQ41 => 4,
+            Self::HQ51 => 5,
+            Self::HQ62 => 6,
+            Self::HQ42 => 4,
+            Self::HQ52 => 5,
+            Self::HQ8 => 8,
         }
     }
 
@@ -93,13 +94,13 @@ impl QuantFormat {
         match self {
             Self::FP16 => 2,  // 2 bytes per element
             Self::HQ3K => HQ3K_BLOCK_SIZE,
-            Self::HQ31K => HQ31K_BLOCK_SIZE,
-            Self::HQ41K => HQ41K_BLOCK_SIZE,
-            Self::HQ51K => HQ51K_BLOCK_SIZE,
-            Self::HQ62K => HQ62K_BLOCK_SIZE,
-            Self::HQ42K => HQ42K_BLOCK_SIZE,
-            Self::HQ52K => HQ52K_BLOCK_SIZE,
-            Self::HQ8K => HQ8K_BLOCK_SIZE,
+            Self::HQ31 => HQ31_BLOCK_SIZE,
+            Self::HQ41 => HQ41_BLOCK_SIZE,
+            Self::HQ51 => HQ51_BLOCK_SIZE,
+            Self::HQ62 => HQ62_BLOCK_SIZE,
+            Self::HQ42 => HQ42_BLOCK_SIZE,
+            Self::HQ52 => HQ52_BLOCK_SIZE,
+            Self::HQ8 => HQ8_BLOCK_SIZE,
         }
     }
 
@@ -111,13 +112,13 @@ impl QuantFormat {
                 let num_blocks = (numel + SUPER_BLOCK_SIZE - 1) / SUPER_BLOCK_SIZE;
                 num_blocks * HQ3K_BLOCK_SIZE
             }
-            Self::HQ31K => hq31k_size(numel),
-            Self::HQ41K => hq41k_size(numel),
-            Self::HQ51K => hq51k_size(numel),
-            Self::HQ62K => hq62k_size(numel),
-            Self::HQ42K => hq42k_size(numel),
-            Self::HQ52K => hq52k_size(numel),
-            Self::HQ8K => hq8k_size(numel),
+            Self::HQ31 => hq31_size(numel),
+            Self::HQ41 => hq41_size(numel),
+            Self::HQ51 => hq51_size(numel),
+            Self::HQ62 => hq62_size(numel),
+            Self::HQ42 => hq42_size(numel),
+            Self::HQ52 => hq52_size(numel),
+            Self::HQ8 => hq8_size(numel),
         }
     }
 }
@@ -127,13 +128,13 @@ impl std::fmt::Display for QuantFormat {
         match self {
             Self::FP16 => write!(f, "FP16"),
             Self::HQ3K => write!(f, "HQ3K"),
-            Self::HQ31K => write!(f, "HQ31K"),
-            Self::HQ41K => write!(f, "HQ41K"),
-            Self::HQ51K => write!(f, "HQ51K"),
-            Self::HQ62K => write!(f, "HQ62K"),
-            Self::HQ42K => write!(f, "HQ42K"),
-            Self::HQ52K => write!(f, "HQ52K"),
-            Self::HQ8K => write!(f, "HQ8K"),
+            Self::HQ31 => write!(f, "HQ31"),
+            Self::HQ41 => write!(f, "HQ41"),
+            Self::HQ51 => write!(f, "HQ51"),
+            Self::HQ62 => write!(f, "HQ62"),
+            Self::HQ42 => write!(f, "HQ42"),
+            Self::HQ52 => write!(f, "HQ52"),
+            Self::HQ8 => write!(f, "HQ8"),
         }
     }
 }
@@ -151,13 +152,13 @@ pub fn quantize(data: &[f32], format: QuantFormat, use_mse: bool) -> Vec<u8> {
             // TODO: Implementar HQ3K
             unimplemented!("HQ3K not yet implemented")
         }
-        QuantFormat::HQ31K => quantize_hq31k(data, use_mse),
-        QuantFormat::HQ41K => quantize_hq41k(data, use_mse),
-        QuantFormat::HQ51K => quantize_hq51k(data, use_mse),
-        QuantFormat::HQ62K => quantize_hq62k(data, use_mse),
-        QuantFormat::HQ42K => quantize_hq42k(data),
-        QuantFormat::HQ52K => quantize_hq52k(data),
-        QuantFormat::HQ8K => quantize_hq8k(data),
+        QuantFormat::HQ31 => quantize_hq31(data, use_mse),
+        QuantFormat::HQ41 => quantize_hq41(data, use_mse),
+        QuantFormat::HQ51 => quantize_hq51(data, use_mse),
+        QuantFormat::HQ62 => quantize_hq62(data, use_mse),
+        QuantFormat::HQ42 => quantize_hq42(data),
+        QuantFormat::HQ52 => quantize_hq52(data),
+        QuantFormat::HQ8 => quantize_hq8(data),
     }
 }
 
@@ -176,12 +177,12 @@ pub fn dequantize(data: &[u8], format: QuantFormat, numel: usize) -> Vec<f32> {
         QuantFormat::HQ3K => {
             unimplemented!("HQ3K dequantize not yet implemented")
         }
-        QuantFormat::HQ31K => dequantize_hq31k(data, numel),
-        QuantFormat::HQ62K => dequantize_hq62k(data, numel),
-        QuantFormat::HQ42K => dequantize_hq42k(data, numel),
-        QuantFormat::HQ52K => dequantize_hq52k(data, numel),
-        QuantFormat::HQ8K => dequantize_hq8k(data, numel),
-        QuantFormat::HQ41K | QuantFormat::HQ51K => {
+        QuantFormat::HQ31 => dequantize_hq31(data, numel),
+        QuantFormat::HQ62 => dequantize_hq62(data, numel),
+        QuantFormat::HQ42 => dequantize_hq42(data, numel),
+        QuantFormat::HQ52 => dequantize_hq52(data, numel),
+        QuantFormat::HQ8 => dequantize_hq8(data, numel),
+        QuantFormat::HQ41 | QuantFormat::HQ51 => {
             unimplemented!("compact dequantize pendiente (usar kernels del engine)")
         }
     }

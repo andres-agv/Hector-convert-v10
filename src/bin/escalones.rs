@@ -63,23 +63,23 @@ fn main() -> Result<()> {
         let original: Vec<f32> = (0..filas * cols).map(|i| a_f32(raw, &dtype, i)).collect();
 
         let mut linea = format!("{etiqueta:<12} {cols:>9} {filas:>8}  ");
-        for formato in ["hq31k", "hq44k_g16", "hq52k", "hq62k", "hq8k"] {
+        for formato in ["hq31", "hq44", "hq52", "hq62", "hq8"] {
             let (bytes, vuelta) = match formato {
-                "hq31k" => (helios_convert_v10::hqs::hq31k_size(original.len()),
-                            helios_convert_v10::hqs::dequantize_hq31k(
-                                &helios_convert_v10::hqs::quantize_hq31k(&original, true), original.len())),
-                "hq44k_g16" => (original.len() / 256 * 152,
+                "hq31" => (helios_convert_v10::hqs::hq31_size(original.len()),
+                            helios_convert_v10::hqs::dequantize_hq31(
+                                &helios_convert_v10::hqs::quantize_hq31(&original, true), original.len())),
+                "hq44" => (original.len() / 256 * 152,
                             helios_convert_v10::hqs::v4::dequantize(
                                 &helios_convert_v10::hqs::v4::quantize(&original, cols, &[])?, original.len())?),
-                "hq52k" => (helios_convert_v10::hqs::hq52k_size(original.len()),
-                            helios_convert_v10::hqs::dequantize_hq52k(
-                                &helios_convert_v10::hqs::quantize_hq52k(&original), original.len())),
-                "hq62k" => (helios_convert_v10::hqs::hq62k_size(original.len()),
-                            helios_convert_v10::hqs::dequantize_hq62k(
-                                &helios_convert_v10::hqs::quantize_hq62k(&original, true), original.len())),
-                _ => (helios_convert_v10::hqs::hq8k_size(original.len()),
-                            helios_convert_v10::hqs::dequantize_hq8k(
-                                &helios_convert_v10::hqs::quantize_hq8k(&original), original.len())),
+                "hq52" => (helios_convert_v10::hqs::hq52_size(original.len()),
+                            helios_convert_v10::hqs::dequantize_hq52(
+                                &helios_convert_v10::hqs::quantize_hq52(&original), original.len())),
+                "hq62" => (helios_convert_v10::hqs::hq62_size(original.len()),
+                            helios_convert_v10::hqs::dequantize_hq62(
+                                &helios_convert_v10::hqs::quantize_hq62(&original, true), original.len())),
+                _ => (helios_convert_v10::hqs::hq8_size(original.len()),
+                            helios_convert_v10::hqs::dequantize_hq8(
+                                &helios_convert_v10::hqs::quantize_hq8(&original), original.len())),
             };
             let bits = bytes as f64 * 8.0 / original.len() as f64;
             linea += &format!("{formato} {:.2}b {:.3}%   ", bits, 100.0 * l2_relativo(&original, &vuelta));
@@ -94,7 +94,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(imp.len() == cols, "la importancia trae {} valores y las columnas son {cols}", imp.len());
             let q = helios_convert_v10::hqs::v4::quantize(&original, cols, &imp)?;
             let vuelta = helios_convert_v10::hqs::v4::dequantize(&q, original.len())?;
-            println!("{:<12} {:>9} {:>8}  hq44k_g16 calibrado 4.75b {:.3}%", "  (con imp)", cols, filas,
+            println!("{:<12} {:>9} {:>8}  hq44 calibrado 4.75b {:.3}%", "  (con imp)", cols, filas,
                      100.0 * l2_relativo(&original, &vuelta));
         }
     }

@@ -3,6 +3,20 @@ use crate::format::{xxh3_128, ALIGN, PAYLOAD_START};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeSet, HashMap};
 
+
+/// El nombre de hoy de un formato leído de un HNF. Hasta el 2026-12-06 los HQS llevaban una K
+/// (hq8k, hq52k, hq44k_g16, hq33k_g16…) que solo decía «superbloque de 256», como las K-quants
+/// de llama.cpp. Los HNF de antes la siguen trayendo y se leen tal cual (la identidad del fichero
+/// se calcula con lo escrito): lo que interpreta un dtype pasa por aquí.
+pub fn canonical_dtype(name: &str) -> String {
+    let digits = name.strip_prefix("hq").map(|r| r.chars().take_while(|c| c.is_ascii_digit()).count()).unwrap_or(0);
+    let known = digits == 2 || (digits == 1 && name.as_bytes()[2] == b'8');
+    let rest = &name[2.min(name.len()) + digits..];
+    if !known || !(rest == "k" || rest.starts_with("k_")) { return name.into(); }
+    let out = format!("{}{}", &name[..2 + digits], &rest[1..]);
+    if out == "hq44_g16" { "hq44".into() } else { out }
+}
+
 pub const META_MAGIC: &[u8; 4] = b"HNFM";
 pub const META_VERSION: u32 = 1;
 const OPTIONAL_SECTION: u32 = 1 << 31;
@@ -299,14 +313,14 @@ impl Metadata {
     /// Bytes que ocupan `elements` pesos en `dtype`, o None si el dtype no se conoce.
     pub fn bytes_for(dtype: &str, elements: u64) -> Option<u64> {
         let block = |bytes: u64| (elements % 256 == 0).then(|| elements / 256 * bytes);
-        match dtype {
+        match canonical_dtype(dtype).as_str() {
             "fp32" | "int32" => Some(elements * 4),
             "fp16" | "bf16" => Some(elements * 2),
             "int8" => Some(elements),
-            "hq44k_g16" => block(152),
-            "hq52k" => block(184),
-            "hq62k" => block(264),
-            "hq8k" => block(272),
+            "hq44" => block(152),
+            "hq52" => block(184),
+            "hq62" => block(264),
+            "hq8" => block(272),
             "q8_b32" | "iq4nl_b32" => crate::hqs::b32::size(dtype, elements as usize).map(|b| b as u64),
             _ => None,
         }
@@ -419,4 +433,20 @@ impl<'a> In<'a> {
         Ok(Property { key, value })
     }
     fn end(&self) -> Result<()> { ensure!(self.at == self.b.len(), "bytes sobrantes en una sección"); Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_dtype_names_read_as_today() {
+        for (old, new) in [("hq8k", "hq8"), ("hq52k", "hq52"), ("hq62k", "hq62"), ("hq44k_g16", "hq44"), ("hq33k_g32", "hq33_g32")] {
+            assert_eq!(canonical_dtype(old), new);
+            assert_eq!(Metadata::bytes_for(old, 512), Metadata::bytes_for(new, 512));
+        }
+        for same in ["hq8", "hq52", "hq44", "fp16", "q8_b32", "iq4nl_b32", "hq4k", "hq5k"] {
+            assert_eq!(canonical_dtype(same), same);
+        }
+    }
 }

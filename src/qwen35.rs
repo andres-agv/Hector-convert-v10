@@ -70,19 +70,19 @@ pub struct Options<'a> {
     pub levels: Levels,
     /// Añade la torre visual como componente opcional, en FP16 y sin cuantizar.
     pub vision: bool,
-    /// Importancia por columna para lo que vaya en HQ44 o HQ52K (`scripts/importancia.py`): un
+    /// Importancia por columna para lo que vaya en HQ44 o HQ52 (`scripts/importancia.py`): un
     /// `<dir>/<nombre del peso en el checkpoint>.f32` por matriz, un f32 por columna de
     /// entrada. Con ella, cada una de esas matrices tiene que traer la suya; sin ella, HQ44 va
-    /// con importancia 1 y HQ52K con el paso del máximo de cada grupo, como siempre.
+    /// con importancia 1 y HQ52 con el paso del máximo de cada grupo, como siempre.
     /// Los expertos empaquetados de un MoE y el embedding (una tabla) van siempre sin ella.
     pub importance: Option<&'a Path>,
 }
 
-/// La importancia de una matriz que va en HQ44 o HQ52K, o vacía si no se calibra.
+/// La importancia de una matriz que va en HQ44 o HQ52, o vacía si no se calibra.
 fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     let Some(dir) = dir else { return Ok(Vec::new()) };
     // El embedding es una tabla: se leen sus filas enteras, no se multiplica por una entrada.
-    let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52k";
+    let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52";
     if !calibrated || t.shape.len() != 2 || t.canonical.ends_with("token_embedding.weight") {
         return Ok(Vec::new());
     }
@@ -108,7 +108,7 @@ impl Levels {
     }
 
     /// `grupo=escalón` separados por comas, sobre una base en FP16. Grupos: `emb`, `head`,
-    /// `attn`, `lin`, `mlp`, `experts`, `ple` y `todo`. Escalones: `fp16`, `hq8k`, `hq52`,
+    /// `attn`, `lin`, `mlp`, `experts`, `ple` y `todo`. Escalones: `fp16`, `hq8`, `hq52`,
     /// `hq44`. Los expertos solo admiten `fp16` o `hq44`, que es lo que lee el MoE del motor.
     /// La tabla de n-gramas (`ple`, Qwen4) va aparte: `fp16`, `q8` o `iq4nl`, por bloques de
     /// 32 para que cada fila se lea sola; `todo` no la toca.
@@ -125,9 +125,9 @@ impl Levels {
                 continue;
             }
             let level = match level {
-                "fp16" => "fp16", "hq8k" | "hq8" => "hq8k", "hq52k" | "hq52" => "hq52k",
+                "fp16" => "fp16", "hq8" | "hq8k" => "hq8", "hq52" | "hq52k" => "hq52",
                 "hq44" | "hq44k" => crate::hqs::v4::DTYPE,
-                other => bail!("escalón desconocido: {other} (fp16, hq8k, hq52 o hq44)"),
+                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52 o hq44)"),
             };
             match group {
                 "emb" => levels.emb = level, "head" => levels.head = level, "attn" => levels.attn = level,
@@ -174,9 +174,9 @@ impl Levels {
 
 fn stored_bytes(dtype: &str, elements: u64) -> u64 {
     match dtype {
-        "hq8k" => crate::hqs::hq8k_size(elements as usize) as u64,
-        "hq52k" => crate::hqs::hq52k_size(elements as usize) as u64,
-        "hq44k_g16" => elements / 256 * 152,
+        "hq8" => crate::hqs::hq8_size(elements as usize) as u64,
+        "hq52" => crate::hqs::hq52_size(elements as usize) as u64,
+        "hq44" => elements / 256 * 152,
         "q8_b32" | "iq4nl_b32" => crate::hqs::b32::size(dtype, elements as usize).unwrap() as u64,
         _ => elements * 2,
     }
@@ -451,9 +451,9 @@ fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) ->
             let values: Vec<f32> = (start..elements.min(start + batch)).into_par_iter().map(|i| source_f32(raw, dtype, i)).collect();
             ensure!(values.par_iter().all(|v| v.is_finite()), "{}: valores no finitos", t.canonical);
             match t.dtype {
-                "hq8k" => w.write_all(&crate::hqs::quantize_hq8k(&values))?,
-                "hq52k" if imp.is_empty() => w.write_all(&crate::hqs::quantize_hq52k(&values))?,
-                "hq52k" => w.write_all(&crate::hqs::quantize_hq52k_weighted(&values, row, imp)?)?,
+                "hq8" => w.write_all(&crate::hqs::quantize_hq8(&values))?,
+                "hq52" if imp.is_empty() => w.write_all(&crate::hqs::quantize_hq52(&values))?,
+                "hq52" => w.write_all(&crate::hqs::quantize_hq52_weighted(&values, row, imp)?)?,
                 "q8_b32" | "iq4nl_b32" => w.write_all(&crate::hqs::b32::quantize(t.dtype, &values))?,
                 // Sin calibrar (`imp` vacía), importancia 1 en todas las columnas.
                 _ => w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?,
@@ -884,12 +884,12 @@ mod tests {
 
     #[test]
     fn each_group_takes_its_own_level_and_small_tensors_stay_in_fp16() {
-        let levels = Levels::parse("todo=hq8k,mlp=hq44,experts=hq44,head=hq52").unwrap();
+        let levels = Levels::parse("todo=hq8,mlp=hq44,experts=hq44,head=hq52").unwrap();
         let of = |name: &str, shape: &[usize]| levels.of(name, shape).unwrap();
-        assert_eq!(of("token_embedding.weight", &[1000, 1024]), "hq8k");
-        assert_eq!(of("lm_head.weight", &[1000, 1024]), "hq52k");
-        assert_eq!(of("layer3.attn.q_proj.weight", &[4096, 1024]), "hq8k");
-        assert_eq!(of("layer0.lin.qkv.weight", &[6144, 1024]), "hq8k");
+        assert_eq!(of("token_embedding.weight", &[1000, 1024]), "hq8");
+        assert_eq!(of("lm_head.weight", &[1000, 1024]), "hq52");
+        assert_eq!(of("layer3.attn.q_proj.weight", &[4096, 1024]), "hq8");
+        assert_eq!(of("layer0.lin.qkv.weight", &[6144, 1024]), "hq8");
         assert_eq!(of("layer0.mlp.down.weight", &[1024, 3584]), crate::hqs::v4::DTYPE);
         assert_eq!(of("layer0.moe.experts.down.weight", &[256, 2048, 512]), crate::hqs::v4::DTYPE);
         for name in ["layer0.lin.a.weight", "layer0.lin.b.weight", "layer0.lin.conv.weight", "layer0.lin.a_log",
@@ -898,9 +898,9 @@ mod tests {
         }
         assert_eq!(Levels::parse("").unwrap(), Levels::fp16());
         // «todo» no arrastra a los expertos: solo admiten fp16 o hq44.
-        assert_eq!(Levels::parse("todo=hq8k").unwrap().experts, "fp16");
-        assert!(Levels::parse("experts=hq8k").is_err());
-        assert!(Levels::parse("mlp=q4").is_err() && Levels::parse("cosa=hq8k").is_err());
+        assert_eq!(Levels::parse("todo=hq8").unwrap().experts, "fp16");
+        assert!(Levels::parse("experts=hq8").is_err());
+        assert!(Levels::parse("mlp=q4").is_err() && Levels::parse("cosa=hq8").is_err());
         assert!(levels.of("layer0.mlp.down.weight", &[1024, 1000]).is_err());
     }
 

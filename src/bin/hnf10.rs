@@ -38,13 +38,13 @@ enum Command {
         #[arg(long)] out: PathBuf,
         /// Denso: añade la torre visual en el mismo fichero, como componente opcional.
         #[arg(long)] vision: bool,
-        /// Denso: MLP y tabla PLE en HQ44 (unos 5 GB el E4B); si no, todo en HQ8K («q8»).
+        /// Denso: MLP y tabla PLE en HQ44 (unos 5 GB el E4B); si no, todo en HQ8 («q8»).
         #[arg(long)] compacto: bool,
-        /// Denso: formato de la tabla PLE aparte del perfil: hq44, hq52 o hq8k.
+        /// Denso: formato de la tabla PLE aparte del perfil: hq44, hq52 o hq8.
         #[arg(long)] ple: Option<String>,
-        /// Denso: escalón del embedding, hq8k (por defecto) o hq52.
+        /// Denso: escalón del embedding, hq8 (por defecto) o hq52.
         #[arg(long)] embedding: Option<String>,
-        /// Denso: escalón de la atención, hq8k (por defecto) o hq52.
+        /// Denso: escalón de la atención, hq8 (por defecto) o hq52.
         #[arg(long)] attention: Option<String>,
         /// Denso: escalón de la MLP entera; por defecto, el del perfil (HQ44 en el compacto).
         #[arg(long)] mlp: Option<String>,
@@ -53,15 +53,15 @@ enum Command {
         /// Denso: copia el perfil, la PLE, los escalones y la calibración de otro HNFv10.
         /// Lo que se pase a mano manda sobre lo que diga ese fichero.
         #[arg(long)] like: Option<PathBuf>,
-        /// Atención, MLP compartida y embedding en HQ8K (perfil compacto); si no, HQ44.
+        /// Atención, MLP compartida y embedding en HQ8 (perfil compacto); si no, HQ44.
         #[arg(long)] dense_hq8: bool,
         /// Importancia HQ44: por experto en el MoE (layerN.gate_up.f32 y layerN.down.f32), y por
         /// columna de cada mlp.down en el denso (text.layerN.mlp.down.weight.f32).
         #[arg(long)] importance: Option<PathBuf>,
         /// Qwen3.5 y Qwen4: escalón por grupo de matrices, `grupo=escalón` separados por comas.
-        /// Grupos emb, head, attn, lin, mlp, experts y todo; escalones fp16, hq8k, hq52 y hq44.
+        /// Grupos emb, head, attn, lin, mlp, experts y todo; escalones fp16, hq8, hq52 y hq44.
         /// En el Qwen4, `ple` es la tabla de n-gramas: fp16, q8 o iq4nl. Sin esto, todo en
-        /// FP16. Ejemplo: `todo=hq8k,experts=hq44,ple=iq4nl`.
+        /// FP16. Ejemplo: `todo=hq8,experts=hq44,ple=iq4nl`.
         #[arg(long)] escalones: Option<String>,
         #[arg(long, default_value = "")] commit: String,
         #[arg(long, default_value_t = 10)] threads: usize,
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
             }
             anyhow::ensure!(escalones.is_none(), "--escalones es de la familia Qwen3.5");
             if config["text_config"]["enable_moe_block"] != true {
-                anyhow::ensure!(!dense_hq8, "--dense-hq8 es del MoE; el denso ya va en HQ8K");
+                anyhow::ensure!(!dense_hq8, "--dense-hq8 es del MoE; el denso ya va en HQ8");
                 // La receta de otro fichero, si se pide. Los flags explicitos pisan lo que diga.
                 let (mut compacto, mut ple, mut embedding, mut attention, mut importance) =
                     (compacto, ple, embedding, attention, importance);
@@ -160,21 +160,21 @@ fn main() -> Result<()> {
                     let step = recipe.metadata.provenance.first()
                         .ok_or_else(|| anyhow::anyhow!("{} no tiene procedencia", path.display()))?;
                     let value_of = |clave: &str| step.params.iter().find(|q| q.key == clave)
-                        .and_then(|q| if let helios_convert_v10::metadata::Value::Str(x) = &q.value { Some(x.clone()) } else { None });
+                        .and_then(|q| if let helios_convert_v10::metadata::Value::Str(x) = &q.value { Some(x.clone()) } else { None })
+                        .map(|x| helios_convert_v10::metadata::canonical_dtype(&x));
                     match value_of("profile").as_deref() {
                         Some("compacto") => compacto = true,
                         Some("q8") => compacto = false,
                         otro => anyhow::bail!("{}: perfil «{}» que no se sabe rehacer", path.display(), otro.unwrap_or("ausente")),
                     }
-                    if ple.is_none() { ple = match value_of("ple").as_deref() {
-                        Some("hq52k") => Some("hq52".into()), Some("hq8k") => Some("hq8k".into()), _ => None }; }
-                    if embedding.is_none() { embedding = value_of("embedding").map(|x| if x == "hq52k" { "hq52".into() } else { x }); }
+                    // Los valores pasan por canonical_dtype: los HNF de antes del 2026-12-06 dicen hq8k, hq52k.
+                    if ple.is_none() { ple = value_of("ple").filter(|x| x == "hq52" || x == "hq8"); }
+                    if embedding.is_none() { embedding = value_of("embedding"); }
                     // «atencion» es la clave que escribieron los HNF de la primera tanda.
-                    if attention.is_none() { attention = value_of("attention").or_else(|| value_of("atencion"))
-                        .map(|x| if x == "hq52k" { "hq52".into() } else { x }); }
+                    if attention.is_none() { attention = value_of("attention").or_else(|| value_of("atencion")); }
                     let propio = |x: &String| x != "from profile" && x != "del perfil";
-                    if mlp.is_none() { mlp = value_of("mlp").filter(propio).map(|x| x.trim_end_matches('k').into()); }
-                    if mlp_down.is_none() { mlp_down = value_of("mlp_down").filter(propio).map(|x| x.trim_end_matches('k').into()); }
+                    if mlp.is_none() { mlp = value_of("mlp").filter(propio); }
+                    if mlp_down.is_none() { mlp_down = value_of("mlp_down").filter(propio); }
                     if importance.is_none() {
                         if let Some(cal) = value_of("calibration").filter(|c| c != "none") {
                             let dir = PathBuf::from(&cal);
@@ -185,23 +185,25 @@ fn main() -> Result<()> {
                     eprintln!("receta de {}: perfil {}, ple {:?}, embedding {:?}, atencion {:?}, importancia {:?}",
                               path.display(), if compacto { "compacto" } else { "q8" }, ple, embedding, attention, importance);
                 }
-                let ple_table = match ple.as_deref() {
+                // Las opciones de la línea de órdenes admiten también los nombres con K de antes.
+                let canon = |v: &Option<String>| v.as_deref().map(helios_convert_v10::metadata::canonical_dtype);
+                let ple_table = match canon(&ple).as_deref() {
                     None | Some("hq44") => helios_convert_v10::gemma4_dense::Ple::FromProfile,
                     Some("hq52") => helios_convert_v10::gemma4_dense::Ple::Hq52,
-                    Some("hq8k") => helios_convert_v10::gemma4_dense::Ple::Hq8,
-                    Some(otro) => anyhow::bail!("--ple {otro}: solo hq44, hq52 o hq8k"),
+                    Some("hq8") => helios_convert_v10::gemma4_dense::Ple::Hq8,
+                    Some(otro) => anyhow::bail!("--ple {otro}: solo hq44, hq52 o hq8"),
                 };
-                let level = |v: &Option<String>| match v.as_deref() {
-                    None | Some("hq8k") => Ok(helios_convert_v10::gemma4_dense::Level::Hq8),
+                let level = |v: &Option<String>| match canon(v).as_deref() {
+                    None | Some("hq8") => Ok(helios_convert_v10::gemma4_dense::Level::Hq8),
                     Some("hq52") => Ok(helios_convert_v10::gemma4_dense::Level::Hq52),
-                    Some(otro) => Err(anyhow::anyhow!("{otro}: solo hq8k o hq52")),
+                    Some(otro) => Err(anyhow::anyhow!("{otro}: solo hq8 o hq52")),
                 };
-                let mlp_level = |v: &Option<String>| match v.as_deref() {
+                let mlp_level = |v: &Option<String>| match canon(v).as_deref() {
                     None => Ok(helios_convert_v10::gemma4_dense::Mlp::FromProfile),
                     Some("hq44") => Ok(helios_convert_v10::gemma4_dense::Mlp::FromProfile),
                     Some("hq52") => Ok(helios_convert_v10::gemma4_dense::Mlp::Hq52),
-                    Some("hq8k") | Some("hq8") => Ok(helios_convert_v10::gemma4_dense::Mlp::Hq8),
-                    Some(otro) => Err(anyhow::anyhow!("{otro}: solo hq44, hq52 o hq8k")),
+                    Some("hq8") => Ok(helios_convert_v10::gemma4_dense::Mlp::Hq8),
+                    Some(otro) => Err(anyhow::anyhow!("{otro}: solo hq44, hq52 o hq8")),
                 };
                 let chosen_mlp = mlp_level(&mlp)?;
                 let identity = helios_convert_v10::gemma4_dense::convert(&helios_convert_v10::gemma4_dense::Options {
@@ -245,6 +247,7 @@ fn main() -> Result<()> {
                 let bad = verify_tensors(path, &opened.metadata)?;
                 anyhow::ensure!(bad.is_empty(), "{}: bytes que no cumplen su hash: {bad:?}", path.display());
             }
+            use helios_convert_v10::metadata::canonical_dtype;
             let (fa, fb) = (std::fs::File::open(&a)?, std::fs::File::open(&b)?);
             let index: std::collections::HashMap<&str, &helios_convert_v10::metadata::Tensor> =
                 ob.metadata.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
@@ -252,13 +255,13 @@ fn main() -> Result<()> {
             for t in &oa.metadata.tensors {
                 let Some(u) = index.get(t.name.as_str()) else { other.push(format!("{} falta en B", t.name)); continue };
                 let kind_of = |o: &helios_convert_v10::file::Opened, id: u32| o.metadata.components.iter().find(|c| c.id == id).map(|c| c.kind);
-                if t.dtype != u.dtype || t.shape != u.shape || t.logical_last != u.logical_last || t.experts != u.experts
+                if canonical_dtype(&t.dtype) != canonical_dtype(&u.dtype) || t.shape != u.shape || t.logical_last != u.logical_last || t.experts != u.experts
                     || t.layer != u.layer || t.size != u.size || kind_of(&oa, t.component) != kind_of(&ob, u.component) {
                     other.push(format!("{}: descriptores distintos", t.name));
                     continue;
                 }
                 if t.hash == u.hash { same += 1; continue; }
-                if t.dtype == "hq44k_g16" {
+                if canonical_dtype(&t.dtype) == "hq44" {
                     let (mut x, mut y) = (vec![0u8; t.size as usize], vec![0u8; u.size as usize]);
                     fa.read_exact_at(&mut x, t.offset)?; fb.read_exact_at(&mut y, u.offset)?;
                     if x.chunks_exact(152).zip(y.chunks_exact(152)).all(|(p, q)| p[..24] == q[..24]) { grid += 1; continue; }

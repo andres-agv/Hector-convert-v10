@@ -39,13 +39,13 @@ En las familias Qwen el formato se elige por grupos con `--escalones grupo=escal
 
 | Grupo | Qué es | Escalones |
 |---|---|---|
-| `emb`, `head` | embedding y cabeza | `fp16`, `hq8k`, `hq52`, `hq44` |
+| `emb`, `head` | embedding y cabeza | `fp16`, `hq8`, `hq52`, `hq44` |
 | `attn`, `lin`, `mlp` | atención, DeltaNet y MLP (o experto compartido) | ídem |
 | `experts` | expertos del MoE | `fp16`, `hq44` |
 | `ple` | tabla de n-gramas del Qwen4 | `fp16`, `q8`, `iq4nl` (bloques de 32) |
 | `todo` | todos menos `experts` y `ple` | |
 
-Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44 o HQ52K se cuantiza
+Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44 o HQ52 se cuantiza
 con la importancia por columna de cada matriz, que captura `scripts/importancia.py` con transformers
 sobre unos textos de calibración (no los que se vayan a usar para evaluar). En el Qwen3.5 9B
 todo en HQ44 da de 2 a 4 puntos más de acierto con el mismo tamaño (docs/HNFV10.md §17).
@@ -54,7 +54,7 @@ El Qwen4 35B-A3B en 34,7 GB:
 
 ```bash
 target/release/hnf10 convert --model Qwen4-35B-A3B/ --out qwen4-35b-a3b.v10.hnf \
-    --escalones todo=hq8k,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
+    --escalones todo=hq8,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,

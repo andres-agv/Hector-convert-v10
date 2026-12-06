@@ -1,11 +1,11 @@
 // src/hqs/hq8.rs
 // ============================================================================
-// HQ8K — escalón de 8 bits de HQS (2026-11-02)
+// HQ8 — escalón de 8 bits de HQS (2026-11-02)
 // ============================================================================
 //
-// Sustituye a HQ6.2K, que gastaba 2 bits por peso en metadatos. Medido sobre
-// pesos reales de Gemma 4 26B, HQ8K da 0,56 % de error L2 relativo, igual que
-// Q8_0 de llama.cpp (0,555 %), frente al 1,11 % de HQ6.2K con casi los mismos
+// Sustituye a HQ6.2, que gastaba 2 bits por peso en metadatos. Medido sobre
+// pesos reales de Gemma 4 26B, HQ8 da 0,56 % de error L2 relativo, igual que
+// Q8_0 de llama.cpp (0,555 %), frente al 1,11 % de HQ6.2 con casi los mismos
 // bits.
 //
 // Superbloque de 256 pesos, 272 bytes (8,5 bits/peso), alineado a 16 bytes:
@@ -21,8 +21,8 @@ use super::common::{pad_to_superblock, EPS, SUPER_BLOCK_SIZE};
 use half::f16;
 use rayon::prelude::*;
 
-pub const HQ8K_HEADER_SIZE: usize = 16;
-pub const HQ8K_BLOCK_SIZE: usize = HQ8K_HEADER_SIZE + SUPER_BLOCK_SIZE; // 272
+pub const HQ8_HEADER_SIZE: usize = 16;
+pub const HQ8_BLOCK_SIZE: usize = HQ8_HEADER_SIZE + SUPER_BLOCK_SIZE; // 272
 const GROUP: usize = 32;
 const GROUPS: usize = SUPER_BLOCK_SIZE / GROUP;
 
@@ -36,13 +36,13 @@ fn f16_at_least(x: f32) -> f16 {
     if h.to_f32() >= x { h } else { f16::from_bits(h.to_bits() + 1) }
 }
 
-fn quantize_block(block: &[f32]) -> [u8; HQ8K_BLOCK_SIZE] {
+fn quantize_block(block: &[f32]) -> [u8; HQ8_BLOCK_SIZE] {
     let mut ideal = [0.0f32; GROUPS];
     for (g, group) in block.chunks_exact(GROUP).enumerate() {
         ideal[g] = group.iter().fold(0.0f32, |m, x| m.max(x.abs())) / 127.0;
     }
     let peak = ideal.iter().copied().fold(0.0f32, f32::max);
-    let mut out = [0u8; HQ8K_BLOCK_SIZE];
+    let mut out = [0u8; HQ8_BLOCK_SIZE];
     if peak <= EPS {
         return out;
     }
@@ -54,13 +54,13 @@ fn quantize_block(block: &[f32]) -> [u8; HQ8K_BLOCK_SIZE] {
         out[2 + g] = q;
         let step = d * q as f32 / 255.0;
         for i in 0..GROUP {
-            out[HQ8K_HEADER_SIZE + g * GROUP + i] = code(block[g * GROUP + i], step) as u8;
+            out[HQ8_HEADER_SIZE + g * GROUP + i] = code(block[g * GROUP + i], step) as u8;
         }
     }
     out
 }
 
-pub fn quantize_hq8k(data: &[f32]) -> Vec<u8> {
+pub fn quantize_hq8(data: &[f32]) -> Vec<u8> {
     let padded = pad_to_superblock(data);
     padded
         .par_chunks(SUPER_BLOCK_SIZE)
@@ -71,15 +71,15 @@ pub fn quantize_hq8k(data: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-pub fn dequantize_hq8k(data: &[u8], numel: usize) -> Vec<f32> {
-    assert_eq!(data.len() % HQ8K_BLOCK_SIZE, 0, "invalid HQ8K byte length");
-    let mut output = Vec::with_capacity(data.len() / HQ8K_BLOCK_SIZE * SUPER_BLOCK_SIZE);
-    for block in data.chunks_exact(HQ8K_BLOCK_SIZE) {
+pub fn dequantize_hq8(data: &[u8], numel: usize) -> Vec<f32> {
+    assert_eq!(data.len() % HQ8_BLOCK_SIZE, 0, "invalid HQ8 byte length");
+    let mut output = Vec::with_capacity(data.len() / HQ8_BLOCK_SIZE * SUPER_BLOCK_SIZE);
+    for block in data.chunks_exact(HQ8_BLOCK_SIZE) {
         let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
         for g in 0..GROUPS {
             let step = d * block[2 + g] as f32 / 255.0;
             for i in 0..GROUP {
-                output.push(block[HQ8K_HEADER_SIZE + g * GROUP + i] as i8 as f32 * step);
+                output.push(block[HQ8_HEADER_SIZE + g * GROUP + i] as i8 as f32 * step);
             }
         }
     }
@@ -87,8 +87,8 @@ pub fn dequantize_hq8k(data: &[u8], numel: usize) -> Vec<f32> {
     output
 }
 
-pub fn hq8k_size(numel: usize) -> usize {
-    (numel + SUPER_BLOCK_SIZE - 1) / SUPER_BLOCK_SIZE * HQ8K_BLOCK_SIZE
+pub fn hq8_size(numel: usize) -> usize {
+    (numel + SUPER_BLOCK_SIZE - 1) / SUPER_BLOCK_SIZE * HQ8_BLOCK_SIZE
 }
 
 #[cfg(test)]
@@ -112,12 +112,12 @@ mod tests {
 
     #[test]
     fn layout_and_size() {
-        assert_eq!(HQ8K_BLOCK_SIZE, 272);
-        assert_eq!(hq8k_size(256), 272);
-        assert_eq!(hq8k_size(257), 544);
-        let bytes = quantize_hq8k(&sample(512));
+        assert_eq!(HQ8_BLOCK_SIZE, 272);
+        assert_eq!(hq8_size(256), 272);
+        assert_eq!(hq8_size(257), 544);
+        let bytes = quantize_hq8(&sample(512));
         assert_eq!(bytes.len(), 544);
-        for block in bytes.chunks_exact(HQ8K_BLOCK_SIZE) {
+        for block in bytes.chunks_exact(HQ8_BLOCK_SIZE) {
             assert!(block[10..16].iter().all(|b| *b == 0), "reserved bytes must be zero");
             assert!(block[2..10].iter().all(|q| *q >= 1), "every group keeps a nonzero step");
         }
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn roundtrip_error_matches_measured_format() {
         let data = sample(256 * 64);
-        let back = dequantize_hq8k(&quantize_hq8k(&data), data.len());
+        let back = dequantize_hq8(&quantize_hq8(&data), data.len());
         let error = relative_l2(&back, &data);
         assert!(error < 0.007, "relative L2 {error}");
     }
@@ -134,9 +134,9 @@ mod tests {
     #[test]
     fn never_clips_the_group_maximum() {
         let data = sample(256 * 16);
-        let bytes = quantize_hq8k(&data);
-        let back = dequantize_hq8k(&bytes, data.len());
-        for (b, block) in bytes.chunks_exact(HQ8K_BLOCK_SIZE).enumerate() {
+        let bytes = quantize_hq8(&data);
+        let back = dequantize_hq8(&bytes, data.len());
+        for (b, block) in bytes.chunks_exact(HQ8_BLOCK_SIZE).enumerate() {
             let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
             for g in 0..GROUPS {
                 let step = d * block[2 + g] as f32 / 255.0;
@@ -151,11 +151,11 @@ mod tests {
     #[test]
     fn zeros_and_padding() {
         let zeros = vec![0.0f32; 300];
-        let bytes = quantize_hq8k(&zeros);
+        let bytes = quantize_hq8(&zeros);
         assert!(bytes.iter().all(|b| *b == 0));
-        assert_eq!(dequantize_hq8k(&bytes, 300), zeros);
+        assert_eq!(dequantize_hq8(&bytes, 300), zeros);
         let data = sample(300);
-        let back = dequantize_hq8k(&quantize_hq8k(&data), 300);
+        let back = dequantize_hq8(&quantize_hq8(&data), 300);
         assert_eq!(back.len(), 300);
         assert!(relative_l2(&back, &data) < 0.007);
     }

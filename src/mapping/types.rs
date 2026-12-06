@@ -73,18 +73,18 @@ impl QuantHint {
             // se retiraron HQ4K/HQ5K (2026-08-01) no hay version no compacta y
             // to_compact() es identidad.
             Self::HQ5K => match default {
-                crate::hqs::QuantFormat::HQ42K | crate::hqs::QuantFormat::HQ52K =>
-                    crate::hqs::QuantFormat::HQ52K,
-                _ => crate::hqs::QuantFormat::HQ51K,
+                crate::hqs::QuantFormat::HQ42 | crate::hqs::QuantFormat::HQ52 =>
+                    crate::hqs::QuantFormat::HQ52,
+                _ => crate::hqs::QuantFormat::HQ51,
             },
             Self::HQ4K => {
-                if default == crate::hqs::QuantFormat::HQ31K {
-                    crate::hqs::QuantFormat::HQ31K
-                } else if matches!(default, crate::hqs::QuantFormat::HQ42K |
-                                            crate::hqs::QuantFormat::HQ52K) {
-                    crate::hqs::QuantFormat::HQ42K
+                if default == crate::hqs::QuantFormat::HQ31 {
+                    crate::hqs::QuantFormat::HQ31
+                } else if matches!(default, crate::hqs::QuantFormat::HQ42 |
+                                            crate::hqs::QuantFormat::HQ52) {
+                    crate::hqs::QuantFormat::HQ42
                 } else {
-                    crate::hqs::QuantFormat::HQ41K
+                    crate::hqs::QuantFormat::HQ41
                 }
             }
             Self::Default => default,
@@ -151,10 +151,10 @@ mod tests {
     use crate::hqs::QuantFormat;
 
     #[test]
-    fn hq31k_default_only_replaces_mlp_family_hint() {
-        assert_eq!(QuantHint::HQ4K.resolve(QuantFormat::HQ31K), QuantFormat::HQ31K);
-        assert_eq!(QuantHint::HQ5K.resolve(QuantFormat::HQ31K), QuantFormat::HQ51K);
-        assert_eq!(QuantHint::FP16.resolve(QuantFormat::HQ31K), QuantFormat::FP16);
+    fn hq31_default_only_replaces_mlp_family_hint() {
+        assert_eq!(QuantHint::HQ4K.resolve(QuantFormat::HQ31), QuantFormat::HQ31);
+        assert_eq!(QuantHint::HQ5K.resolve(QuantFormat::HQ31), QuantFormat::HQ51);
+        assert_eq!(QuantHint::FP16.resolve(QuantFormat::HQ31), QuantFormat::FP16);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Conversión directa de safetensors a HNFv10 para Gemma 4 MoE.
 //!
-//! El plan, los codificadores (HQ44, HQ8K, HQ52), la importancia por experto, el HTF3 y la
+//! El plan, los codificadores (HQ44, HQ8, HQ52), la importancia por experto, el HTF3 y la
 //! configuración binaria son los del conversor v9.1, usado como biblioteca: cada formato sigue
 //! teniendo una sola implementación. Aquí solo cambia el contenedor. Cada tensor va alineado a
 //! 4 KiB dentro del componente de texto y su xxh3-128 se calcula mientras se escribe.

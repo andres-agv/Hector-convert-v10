@@ -1,9 +1,9 @@
 //! Conversión directa de Gemma 4 densa (E2B, E4B) de safetensors a HNFv10.
 //!
 //! Dos perfiles. `Q8`: toda matriz con columnas múltiplo de 256 (atención, MLP, embedding, PLE y
-//! sus proyecciones) en HQ8K, para GPUs con VRAM de sobra; HQ8K sustituye a HQ62K, descartado el
+//! sus proyecciones) en HQ8, para GPUs con VRAM de sobra; HQ8 sustituye a HQ62, descartado el
 //! 2026-11-02 (docs/HQS_FORMATOS.md). `Compacto`: además, MLP y tabla PLE en HQ44, las dos piezas
-//! grandes; atención y embedding siguen en HQ8K, como en el 26B. Normas y escalares, en FP16. Con `vision`, la torre va en el mismo
+//! grandes; atención y embedding siguen en HQ8, como en el 26B. Normas y escalares, en FP16. Con `vision`, la torre va en el mismo
 //! fichero como componente VISION opcional (vision.rs). Cada tensor de texto va alineado a 4 KiB
 //! y su xxh3-128 se calcula mientras se escribe, como en la conversión del MoE.
 use crate::file::{open, verify_tensors, Builder};
@@ -28,14 +28,14 @@ pub enum Profile { Q8, Compacto }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ple { FromProfile, Hq52, Hq8 }
 
-/// Escalón de las piezas que el perfil deja en HQ8K y se pueden bajar una muesca. El motor
-/// lee HQ52K tanto en matmul como en embedding (`register_kernels.cpp`), y el Q4_K_M de
+/// Escalón de las piezas que el perfil deja en HQ8 y se pueden bajar una muesca. El motor
+/// lee HQ52 tanto en matmul como en embedding (`register_kernels.cpp`), y el Q4_K_M de
 /// Unsloth las lleva aún más abajo, así que merece medirse (docs/HQS_FORMATOS.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level { Hq8, Hq52 }
 
 impl Level {
-    fn dtype(self) -> &'static str { match self { Level::Hq8 => "hq8k", Level::Hq52 => "hq52k" } }
+    fn dtype(self) -> &'static str { match self { Level::Hq8 => "hq8", Level::Hq52 => "hq52" } }
 }
 
 /// Escalón de la MLP, que en el compacto va en HQ44. `down` se elige aparte porque es la
@@ -45,7 +45,7 @@ pub enum Mlp { FromProfile, Hq52, Hq8 }
 
 impl Mlp {
     fn dtype(self, from_profile: &'static str) -> &'static str {
-        match self { Mlp::FromProfile => from_profile, Mlp::Hq52 => "hq52k", Mlp::Hq8 => "hq8k" }
+        match self { Mlp::FromProfile => from_profile, Mlp::Hq52 => "hq52", Mlp::Hq8 => "hq8" }
     }
 }
 
@@ -60,8 +60,10 @@ pub struct Options<'a> {
     pub mlp_down: Mlp,
     pub vision: bool,
     pub commit: &'a str,
-    /// Directorio con la importancia por columna de los `mlp.down`, como el del v9.1
-    /// (`data/hqs_v4/importance-down-e4b`). Sin él, el HQ44 va con importancia 1.
+    /// Importancia por columna. Dos convenciones: la de `scripts/importancia.py`
+    /// (`<dir>/<nombre del peso en el checkpoint>.f32`, para toda matriz en HQ44 o HQ52) y la
+    /// del v9.1 (`<dir>/<canónico>.f32`, solo los `mlp.down`, como `data/hqs_v4/importance-down-e4b`).
+    /// Sin directorio, el HQ44 va con importancia 1 y el HQ52 con el paso del máximo.
     pub importance: Option<&'a Path>,
 }
 
@@ -81,16 +83,16 @@ fn source_f32(raw: &[u8], dtype: &str, i: usize) -> f32 {
 
 /// Cuantizada si la matriz admite superbloques de 256 por fila; si no, FP16. Las normas,
 /// escalares y demás tensores que el mapper pide en FP16 se quedan en FP16, salvo el embedding,
-/// que va en HQ8K como en el 26B. En el compacto, MLP y tabla PLE van en HQ44.
+/// que va en HQ8 como en el 26B. En el compacto, MLP y tabla PLE van en HQ44.
 fn storage(o: &Options, canonical: &str, hint: QuantHint, shape: &[usize]) -> &'static str {
     let matrix = shape.len() >= 2 && shape.last().map_or(false, |&c| c % 256 == 0);
     let embedding = canonical == "text.token_embedding.weight";
     if !matrix || (hint == QuantHint::FP16 && !embedding) { return "fp16"; }
     let ple_table = canonical == "text.ple.token_embedding.weight";
     let large = canonical.contains(".mlp.") || ple_table;
-    let from_profile = if o.profile == Profile::Compacto && large { crate::hqs::v4::DTYPE } else { "hq8k" };
+    let from_profile = if o.profile == Profile::Compacto && large { crate::hqs::v4::DTYPE } else { "hq8" };
     if ple_table {
-        return match o.ple { Ple::FromProfile => from_profile, Ple::Hq52 => "hq52k", Ple::Hq8 => "hq8k" };
+        return match o.ple { Ple::FromProfile => from_profile, Ple::Hq52 => "hq52", Ple::Hq8 => "hq8" };
     }
     if canonical.contains(".mlp.") {
         let down = canonical.ends_with(".mlp.down.weight");
@@ -101,12 +103,25 @@ fn storage(o: &Options, canonical: &str, hint: QuantHint, shape: &[usize]) -> &'
     from_profile
 }
 
-/// Importancia por columna de `<dir>/<canónico>.f32`, la convención del v9.1: solo la tienen
-/// los `mlp.down`, un f32 por columna de entrada. Vacía para todo lo demás.
-fn importance(dir: Option<&Path>, canonical: &str, cols: usize) -> Result<Vec<f32>> {
+/// La importancia por columna de un tensor, o vacía si va sin ella. Con ficheros de
+/// `scripts/importancia.py` en el directorio (nombres del checkpoint), toda matriz en HQ44 o
+/// HQ52 salvo las tablas (embedding y PLE, de las que se leen filas) tiene que traer la suya.
+/// Si no, la convención del v9.1: solo los `mlp.down`, por nombre canónico.
+fn importance(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     let Some(dir) = dir else { return Ok(Vec::new()) };
-    if !canonical.ends_with(".mlp.down.weight") { return Ok(Vec::new()); }
-    let path = dir.join(format!("{canonical}.f32"));
+    let cols = *t.shape.last().context("forma vacía")?;
+    let canonical = t.canonical.as_str();
+    let per_weight = std::fs::read_dir(dir)?.filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".weight.f32") && e.file_name().to_string_lossy().starts_with("model."));
+    let path = if per_weight {
+        let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52";
+        let table = canonical.ends_with("token_embedding.weight");
+        if !calibrated || table || t.shape.len() != 2 { return Ok(Vec::new()); }
+        dir.join(format!("{}.f32", t.source))
+    } else {
+        if !canonical.ends_with(".mlp.down.weight") { return Ok(Vec::new()); }
+        dir.join(format!("{canonical}.f32"))
+    };
     let bytes = std::fs::read(&path).with_context(|| format!("falta la importancia {}", path.display()))?;
     ensure!(bytes.len() == cols * 4, "{canonical}: la importancia trae {} bytes y se esperan {}", bytes.len(), cols * 4);
     Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
@@ -114,9 +129,9 @@ fn importance(dir: Option<&Path>, canonical: &str, cols: usize) -> Result<Vec<f3
 
 fn stored_bytes(dtype: &str, elements: u64) -> u64 {
     match dtype {
-        "hq8k" => crate::hqs::hq8k_size(elements as usize) as u64,
-        "hq52k" => crate::hqs::hq52k_size(elements as usize) as u64,
-        "hq44k_g16" => elements / 256 * 152,
+        "hq8" => crate::hqs::hq8_size(elements as usize) as u64,
+        "hq52" => crate::hqs::hq52_size(elements as usize) as u64,
+        "hq44" => elements / 256 * 152,
         _ => elements * 2,
     }
 }
@@ -131,10 +146,12 @@ fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) ->
         let end = elements.min(start + batch);
         let values: Vec<f32> = (start..end).map(|i| source_f32(raw, dtype, i)).collect();
         ensure!(values.iter().all(|v| v.is_finite()), "{}: valores no finitos", t.canonical);
-        if t.dtype == "hq8k" {
-            w.write_all(&crate::hqs::quantize_hq8k(&values))?;
-        } else if t.dtype == "hq52k" {
-            w.write_all(&crate::hqs::quantize_hq52k(&values))?;
+        if t.dtype == "hq8" {
+            w.write_all(&crate::hqs::quantize_hq8(&values))?;
+        } else if t.dtype == "hq52" && imp.is_empty() {
+            w.write_all(&crate::hqs::quantize_hq52(&values))?;
+        } else if t.dtype == "hq52" {
+            w.write_all(&crate::hqs::quantize_hq52_weighted(&values, row, imp)?)?;
         } else if t.dtype == crate::hqs::v4::DTYPE {
             // `imp` vacía = importancia 1 en todas las columnas, que es como queda sin calibrar.
             w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?;
@@ -213,7 +230,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             let info = reader.tensor_info(&t.source).unwrap();
             let raw = reader.read_raw(&t.source)?;
             let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            let imp = importance(o.importance, &t.canonical, *t.shape.last().context("forma vacía")?)?;
+            let imp = importance(o.importance, t)?;
             emit(&mut hashing, t, raw, &info.dtype, &imp)?;
             ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
             hashes.push((hashing.state.digest128().to_le_bytes(), xxhash_rust::xxh3::xxh3_64(raw)));
@@ -257,7 +274,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
 
     let mut params = vec![
         Property { key: "profile".into(), value: Value::Str(match o.profile { Profile::Q8 => "q8", Profile::Compacto => "compacto" }.into()) },
-        Property { key: "ple".into(), value: Value::Str(match o.ple { Ple::FromProfile => "from profile", Ple::Hq52 => "hq52k", Ple::Hq8 => "hq8k" }.into()) },
+        Property { key: "ple".into(), value: Value::Str(match o.ple { Ple::FromProfile => "from profile", Ple::Hq52 => "hq52", Ple::Hq8 => "hq8" }.into()) },
         Property { key: "embedding".into(), value: Value::Str(o.embedding.dtype().into()) },
         Property { key: "attention".into(), value: Value::Str(o.attention.dtype().into()) },
         Property { key: "mlp".into(), value: Value::Str(o.mlp.dtype("from profile").into()) },
