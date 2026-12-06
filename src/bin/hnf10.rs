@@ -134,6 +134,20 @@ fn main() -> Result<()> {
         }
         Command::Convert { model, out, vision, compacto, ple, embedding, attention, mlp, mlp_down, like, dense_hq8, importance, escalones, commit, threads } => {
             rayon_threads(threads)?;
+            if helios_convert_v10::qimage21::is_qimage21(&model) {
+                // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
+                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                    "Qwen-Image-2.1 elige formato con --escalones (text, dit, io o todo) y lleva la visión siempre");
+                let levels = match &escalones {
+                    Some(spec) => helios_convert_v10::qimage21::Levels::parse(spec)?,
+                    None => helios_convert_v10::qimage21::Levels::fp16(),
+                };
+                let identity = helios_convert_v10::qimage21::convert(&helios_convert_v10::qimage21::Options {
+                    model: &model, out: &out, commit: &commit, levels })?;
+                println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                return Ok(());
+            }
             if helios_convert_v10::flux2::is_flux2(&model) {
                 // FLUX.2 [klein], en formato diffusers: sus escalones van por --escalones (text, dit, io).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()

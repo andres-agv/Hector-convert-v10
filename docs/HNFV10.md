@@ -567,3 +567,53 @@ Escalones con `--escalones`: grupos `text` (codificador), `dit` (lineales de los
 el VAE van siempre en FP16. En FP16 el klein 4B ocupa 14,2 GB (6,2 de codificador, 7,75 de DiT,
 0,17 de VAE) y se convierte en 79 s.
 
+
+## 19. Qwen-Image-2.1 («hex-image»): generación de imagen (2026-12-06)
+
+`hnf10 convert` la reconoce por el `model_index.json` de diffusers (`QwenImage21Pipeline`). Licencia
+del modelo: Qwen Research License (uso no comercial); al redistribuir van la licencia, el aviso de
+cambios y el NOTICE que pide. Componentes de pesos:
+
+| id | tipo | componente | origen | tensores |
+|---|---|---|---|---|
+| 1 | 1 texto | `text.*`, el texto del Qwen3-VL 8B | `text_encoder/` | 1 + 11 por capa (las 36) |
+| 5 | 5 difusión | `dit.*`, el transformer de difusión | `transformer/` | 9 + 9 por bloque |
+| 6 | 6 autoencoder | `vae.*`, codificador y decodificador | `vae/` | todos los del checkpoint |
+| 7 | 2 visión | `vision.*`, la torre del Qwen3-VL (opcional) | `text_encoder/` | 9 + 12 por capa + 6 por fusionador del deepstack |
+
+más tokenizer y plantilla (de `processor/`) y la configuración TNIH del texto.
+
+- **Codificador**: la salida que usa el pipeline es la de la última capa *antes* de la norma final,
+  así que no se guardan ni la norma ni la cabeza. Mientras no haya imágenes, el RoPE 3D de Qwen3-VL
+  es el 1D normal: TNIH de un Qwen3 denso con `final_norm` falso. El pipeline no usa la plantilla
+  Jinja sino una en crudo con un system fijo, que va en propiedades.
+- **Visión**: los nombres de la torre de Qwen3.5 (§17; `vision.patch_embed` aplanado a lineal
+  `[1152, 1536]`) más `vision.deepstackN.{norm,fc1,fc2}`. Siempre en FP16 (1152 columnas no es
+  múltiplo de 256).
+- **DiT**: nombres en `src/qimage21.rs`: `dit.blockN.{q,k,v,o,q_norm,k_norm,mlp_gate,mlp_up,mlp_down}`,
+  `dit.modulation` (escala 1, puerta 1, escala 2, puerta 2, compartida por los bloques),
+  `dit.txt_norm` (peso centrado en cero: escala `w + 1`), `dit.txt_in`, `dit.txt_out`,
+  `dit.img_in`, `dit.time.linear_{1,2}`, `dit.norm_out` (solo escala) y `dit.proj_out`.
+- **VAE**: `vae.` + el nombre del checkpoint; convoluciones `[salida, entrada, kh, kw]`, normas RMS
+  con su `gamma`; todo en FP16.
+
+Propiedades de la configuración, las del Turbo:
+
+| clave | valor | qué es |
+|---|---|---|
+| `image_family` | `qimage21` | familia del generador |
+| `image_prompt_system`, `image_prompt_t2i`, `image_prompt_ti2i` | | el system (sus tokens se quitan de la salida del codificador) y las plantillas en crudo con `{}` donde va el prompt |
+| `text_image_token_id`, `text_vision_start_id`, `text_vision_end_id`, `text_mrope_section` | 151655, 151652, 151653, `24,20,20` | lo de la visión del codificador |
+| `dit_layers`, `dit_heads`, `dit_head_dim`, `dit_mlp_hidden` | 32, 32, 128, 12288 | |
+| `dit_in_channels`, `dit_context_dim`, `dit_time_channels` | 64, 4096, 256 | |
+| `dit_rope_axes`, `dit_rope_theta`, `dit_norm_eps` | `16,56,56`, 10000, 1e-6 | RoPE de 3 ejes (cuadro, alto, ancho) intercalado |
+| `image_schedule`, `image_sample_sigmas`, `image_default_steps` | `qimage21`, 8 sigmas, 8 | sigmas fijos del pipeline; con el programador del checkpoint no se desplazan |
+| `image_base_seq_len`, `image_max_seq_len`, `image_base_shift`, `image_max_shift` | 256, 8192, 0.5, 0.9 | el desplazamiento dinámico, por si otro checkpoint lo usa |
+| `image_output_resolution`, `image_size_multiple` | 1024, 32 | |
+| `vae_latent_channels`, `vae_base_dim`, `vae_decoder_base_dim`, `vae_dim_mult`, `vae_res_blocks` | 64, 96, 144, `1,2,4,8,8`, 2 | |
+| `vae_temporal_downsample`, `vae_in_channels`, `vae_out_channels`, `vae_scale` | `0,1,1,1`, 4, 4, 16 | RGBA, ×16 |
+| `vae_latents_mean`, `vae_latents_std` | 64 valores cada una | normalización de los latentes |
+| `vision_*` | | la torre: capas, ancho, cabezas, parche, fusión, deepstack |
+
+Escalones con `--escalones`: `text`, `dit`, `io` y `todo`, como §18. HQ8 (`todo=hq8`): 17,5 GB.
+HQ44 (`todo=hq8,text=hq44,dit=hq44`): ver el README.

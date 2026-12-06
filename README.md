@@ -15,6 +15,7 @@ lleva escrito.
 | Qwen3.5 / 3.6 | `qwen3_5`, `qwen3_5_moe` | densos y MoE (35B-A3B), con `--vision` |
 | Qwen4 MoE | `qwen4_moe` | hyper-connections, PLE de n-gramas y su tabla, indexador QSA |
 | FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |
+| Qwen-Image-2.1 («hex-image») | `QwenImage21Pipeline` (diffusers) | generación de imagen: codificador Qwen3-VL, DiT, VAE y torre de visión ([§19](docs/HNFV10.md)) |
 
 Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le
 falta una pieza no se convierte.
@@ -75,6 +76,15 @@ target/release/hnf10 convert --model FLUX.2-klein-4B/ --out flux2-klein-4b-hq44.
 
 Los dos están publicados en
 [hex-community/flux2-klein-4b](https://huggingface.co/hex-community/flux2-klein-4b).
+
+Qwen-Image-2.1 («hex-image», licencia Qwen Research: uso no comercial) usa los mismos grupos;
+la torre de visión y el VAE van siempre en FP16:
+
+```bash
+target/release/hnf10 convert --model Qwen-Image-2.1-Turbo/ --out hex-image-2.1-turbo-hq8.v10.hnf --escalones todo=hq8
+target/release/hnf10 convert --model Qwen-Image-2.1-Turbo/ --out hex-image-2.1-turbo-hq44.v10.hnf \
+    --escalones todo=hq8,text=hq44,dit=hq44
+```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
 `--attention`, `--mlp`, `--importance`, `--like` para repetir la receta de otro HNF); ver
