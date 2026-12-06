@@ -27,10 +27,16 @@ pub mod kind {
     pub const VISION: u32 = 2;
     pub const AUDIO: u32 = 3;
     pub const VIDEO: u32 = 4;
+    /// Transformer de difusión que genera imagen (FLUX.2: `dit.*`).
+    pub const DIFFUSION: u32 = 5;
+    /// Autoencoder de imagen: latentes a píxeles y al revés (`vae.*`).
+    pub const AUTOENCODER: u32 = 6;
     pub const TOKENIZER: u32 = 16;
     pub const CONFIG: u32 = 17;
     pub const TEMPLATE: u32 = 18;
-    pub fn known(k: u32) -> bool { matches!(k, TEXT | VISION | AUDIO | VIDEO | TOKENIZER | CONFIG | TEMPLATE) }
+    pub fn known(k: u32) -> bool {
+        matches!(k, TEXT | VISION | AUDIO | VIDEO | DIFFUSION | AUTOENCODER | TOKENIZER | CONFIG | TEMPLATE)
+    }
 }
 
 pub mod step {

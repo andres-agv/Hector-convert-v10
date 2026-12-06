@@ -89,7 +89,7 @@ Cada entrada (100 bytes):
 | Campo | Tipo |
 |---|---|
 | id | u32, único en el fichero |
-| tipo | u32: 1 texto, 2 visión, 3 audio, 4 vídeo, 16 tokenizer, 17 configuración, 18 plantilla |
+| tipo | u32: 1 texto, 2 visión, 3 audio, 4 vídeo, 5 difusión (genera imagen), 6 autoencoder de imagen, 16 tokenizer, 17 configuración, 18 plantilla |
 | flags | u32: bit 0 obligatorio |
 | nombre | cadena |
 | payload | u64 offset, u64 tamaño, u32 alineación |
@@ -521,4 +521,49 @@ código Python y documentación de Hex-core, ajenos a los dos corpus.
 - Escalones elegidos para el 9B: `todo=hq44` + importancia para 8 GB de VRAM y
   `todo=hq8,mlp=hq52` + importancia para 10-12 GB. Con 8k de contexto ocupan 6,6 y 8,6 GB de
   VRAM medidos en una 4070 Ti; el embedding va en RAM.
+
+## 18. FLUX.2 [klein]: generación de imagen (2026-12-06)
+
+Primera familia que no es un modelo de chat. `hnf10 convert` la reconoce por el
+`model_index.json` de diffusers (`Flux2KleinPipeline`) y escribe tres componentes de pesos:
+
+| id | tipo | componente | origen | tensores |
+|---|---|---|---|---|
+| 1 | 1 texto | `text.*`, codificador Qwen3 | `text_encoder/` | 1 + 11 por capa |
+| 5 | 5 difusión | `dit.*`, el transformer de difusión | `transformer/` | 9 + 16 por bloque doble + 4 por simple |
+| 6 | 6 autoencoder | `vae.*`, codificador y decodificador del VAE | `vae/` | los del checkpoint menos `bn.num_batches_tracked` |
+
+más tokenizer (de `tokenizer/`, con `config.json` y `generation_config.json` del codificador),
+configuración TNIH del codificador y plantilla. Los tres son obligatorios: un lector que no
+conozca los tipos 5 y 6 rechaza el fichero, que es lo correcto (no es un modelo de chat).
+
+- **Codificador**: el pipeline toma los estados ocultos tras las capas 9, 18 y 27 (`hidden_states[k]`
+  de transformers, el embedding es el 0), así que se guardan las 27 primeras capas del Qwen3-4B y
+  ni la norma final ni la cabeza. Normas Qwen3 normales (sin el `1 +` de Qwen3.5). TNIH con
+  `num_hidden_layers` 27 y `final_norm` falso.
+- **DiT**: nombres en `src/flux2.rs`. `ff_in` y `qkv_mlp` llevan la SwiGLU de mitades (puerta
+  primero); `norm_out` da escala y luego desplazamiento. Capa = índice del bloque doble, o número
+  de dobles + índice del simple.
+- **VAE**: `vae.` + el nombre del checkpoint, con `to_out.0` → `to_out`; convoluciones
+  `[salida, entrada, kh, kw]`; todo en FP16.
+
+Propiedades de la configuración (componente 3), además de las marcas del chat de §10:
+
+| clave | klein 4B | qué es |
+|---|---|---|
+| `image_family` | `flux2` | familia del generador |
+| `text_hidden_layers`, `text_max_tokens` | `9,18,27`, 512 | capas del codificador que se concatenan y tokens del prompt con relleno (del pipeline) |
+| `dit_double_layers`, `dit_single_layers` | 5, 20 | bloques |
+| `dit_heads`, `dit_head_dim`, `dit_mlp_hidden` | 24, 128, 9216 | |
+| `dit_in_channels`, `dit_context_dim`, `dit_time_channels` | 128, 7680, 256 | |
+| `dit_rope_axes`, `dit_rope_theta`, `dit_norm_eps` | `32,32,32,32`, 2000, 1e-6 | RoPE de 4 ejes intercalado |
+| `image_schedule` | `flux2` | sigmas de 1 a 1/n con el desplazamiento exponencial de `compute_empirical_mu`; Euler de flujo |
+| `image_distilled`, `image_default_steps`, `image_train_timesteps` | sí, 4, 1000 | destilado: sin CFG |
+| `vae_latent_channels`, `vae_block_channels`, `vae_layers_per_block`, `vae_norm_groups` | 32, `128,256,512,512`, 2, 32 | |
+| `vae_batch_norm_eps`, `vae_patch`, `vae_scale`, `vae_mid_attention` | 1e-4, 2, 8, sí | normalización de los latentes, parcheo 2×2, factor de escala |
+
+Escalones con `--escalones`: grupos `text` (codificador), `dit` (lineales de los bloques), `io`
+(embedders, tiempo, modulaciones y salida) y `todo`. `x_embedder` (128 columnas), las normas y
+el VAE van siempre en FP16. En FP16 el klein 4B ocupa 14,2 GB (6,2 de codificador, 7,75 de DiT,
+0,17 de VAE) y se convierte en 79 s.
 

@@ -172,7 +172,7 @@ impl Levels {
     }
 }
 
-fn stored_bytes(dtype: &str, elements: u64) -> u64 {
+pub(crate) fn stored_bytes(dtype: &str, elements: u64) -> u64 {
     match dtype {
         "hq8" => crate::hqs::hq8_size(elements as usize) as u64,
         "hq52" => crate::hqs::hq52_size(elements as usize) as u64,
@@ -185,10 +185,10 @@ fn stored_bytes(dtype: &str, elements: u64) -> u64 {
 /// Filas por tanda al cuantizar: acota la RAM con el embedding y con los expertos.
 const ROWS_PER_BATCH: usize = 8192;
 
-const TENSOR_ALIGN: u64 = 4096;
+pub(crate) const TENSOR_ALIGN: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Change { None, PlusOne }
+pub(crate) enum Change { None, PlusOne }
 
 #[derive(Debug, PartialEq)]
 pub struct Mapped { pub canonical: String, pub layer: i32, pub plus_one: bool }
@@ -421,7 +421,7 @@ fn tokenizer_and_template(model: &Path) -> Result<(Vec<u8>, std::path::PathBuf)>
     Ok((built?, compat))
 }
 
-fn source_f32(raw: &[u8], dtype: &str, i: usize) -> f32 {
+pub(crate) fn source_f32(raw: &[u8], dtype: &str, i: usize) -> f32 {
     match dtype {
         "F32" => f32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()),
         "BF16" => bf16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]).to_f32(),
@@ -429,15 +429,16 @@ fn source_f32(raw: &[u8], dtype: &str, i: usize) -> f32 {
     }
 }
 
-struct Planned {
-    canonical: String, source: String, layer: i32, shape: Vec<usize>, change: Change, dtype: &'static str, bytes: u64,
+pub(crate) struct Planned {
+    pub(crate) canonical: String, pub(crate) source: String, pub(crate) layer: i32, pub(crate) shape: Vec<usize>,
+    pub(crate) change: Change, pub(crate) dtype: &'static str, pub(crate) bytes: u64,
     /// Si el tensor viene en trozos que se juntan por filas, sus nombres en orden.
-    parts: Vec<String>,
+    pub(crate) parts: Vec<String>,
 }
 
 /// Escribe el tensor en FP16. Devuelve cuántos valores no caben exactos en FP16, para dejarlo
 /// dicho en la procedencia: BF16 tiene más exponente y menos mantisa que FP16.
-fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) -> Result<u64> {
+pub(crate) fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) -> Result<u64> {
     let elements: usize = t.shape.iter().product();
     let width = if dtype == "F32" { 4 } else { 2 };
     ensure!(raw.len() == elements * width, "{}: bytes de origen que no cuadran", t.canonical);
@@ -477,7 +478,9 @@ fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) ->
     Ok(inexact)
 }
 
-struct Hashing<'a> { inner: &'a mut dyn Write, state: xxhash_rust::xxh3::Xxh3, written: u64 }
+pub(crate) struct Hashing<'a> {
+    pub(crate) inner: &'a mut dyn Write, pub(crate) state: xxhash_rust::xxh3::Xxh3, pub(crate) written: u64,
+}
 impl Write for Hashing<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?; self.state.update(&buf[..n]); self.written += n as u64; Ok(n)

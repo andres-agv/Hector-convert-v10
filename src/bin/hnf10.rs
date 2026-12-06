@@ -61,7 +61,8 @@ enum Command {
         /// Qwen3.5 y Qwen4: escalón por grupo de matrices, `grupo=escalón` separados por comas.
         /// Grupos emb, head, attn, lin, mlp, experts y todo; escalones fp16, hq8, hq52 y hq44.
         /// En el Qwen4, `ple` es la tabla de n-gramas: fp16, q8 o iq4nl. Sin esto, todo en
-        /// FP16. Ejemplo: `todo=hq8,experts=hq44,ple=iq4nl`.
+        /// FP16. Ejemplo: `todo=hq8,experts=hq44,ple=iq4nl`. En FLUX.2 los grupos son text
+        /// (codificador), dit (bloques del DiT), io (el resto del DiT) y todo.
         #[arg(long)] escalones: Option<String>,
         #[arg(long, default_value = "")] commit: String,
         #[arg(long, default_value_t = 10)] threads: usize,
@@ -133,6 +134,20 @@ fn main() -> Result<()> {
         }
         Command::Convert { model, out, vision, compacto, ple, embedding, attention, mlp, mlp_down, like, dense_hq8, importance, escalones, commit, threads } => {
             rayon_threads(threads)?;
+            if helios_convert_v10::flux2::is_flux2(&model) {
+                // FLUX.2 [klein], en formato diffusers: sus escalones van por --escalones (text, dit, io).
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
+                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                    "FLUX.2 elige formato con --escalones (text, dit, io o todo): las demás opciones no aplican");
+                let levels = match &escalones {
+                    Some(spec) => helios_convert_v10::flux2::Levels::parse(spec)?,
+                    None => helios_convert_v10::flux2::Levels::fp16(),
+                };
+                let identity = helios_convert_v10::flux2::convert(&helios_convert_v10::flux2::Options {
+                    model: &model, out: &out, commit: &commit, levels })?;
+                println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                return Ok(());
+            }
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.

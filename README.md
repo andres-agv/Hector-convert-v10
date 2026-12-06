@@ -14,6 +14,7 @@ lleva escrito.
 | Gemma 4 | cualquier otro | MoE 26B (`text_config.enable_moe_block`) y densos E2B y E4B, con su torre visual |
 | Qwen3.5 / 3.6 | `qwen3_5`, `qwen3_5_moe` | densos y MoE (35B-A3B), con `--vision` |
 | Qwen4 MoE | `qwen4_moe` | hyper-connections, PLE de n-gramas y su tabla, indexador QSA |
+| FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |
 
 Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le
 falta una pieza no se convierte.
@@ -55,6 +56,13 @@ El Qwen4 35B-A3B en 34,7 GB:
 ```bash
 target/release/hnf10 convert --model Qwen4-35B-A3B/ --out qwen4-35b-a3b.v10.hnf \
     --escalones todo=hq8,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
+```
+
+En FLUX.2 los grupos son `text` (codificador), `dit` (bloques del DiT), `io` (el resto del DiT) y
+`todo`; el VAE va siempre en FP16. La carpeta es la del checkpoint de diffusers:
+
+```bash
+target/release/hnf10 convert --model FLUX.2-klein-4B/ --out flux2-klein-4b.v10.hnf --escalones todo=hq8
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
