@@ -62,8 +62,19 @@ En FLUX.2 los grupos son `text` (codificador), `dit` (bloques del DiT), `io` (el
 `todo`; el VAE va siempre en FP16. La carpeta es la del checkpoint de diffusers:
 
 ```bash
-target/release/hnf10 convert --model FLUX.2-klein-4B/ --out flux2-klein-4b.v10.hnf --escalones todo=hq8
+target/release/hnf10 convert --model FLUX.2-klein-4B/ --out flux2-klein-4b-hq8.v10.hnf --escalones todo=hq8
 ```
+
+Para tarjetas de 8 GB, codificador y bloques del DiT en HQ44 (4,4 GB en vez de 7,6; a ojo, la
+misma calidad):
+
+```bash
+target/release/hnf10 convert --model FLUX.2-klein-4B/ --out flux2-klein-4b-hq44.v10.hnf \
+    --escalones todo=hq8,text=hq44,dit=hq44
+```
+
+Los dos están publicados en
+[hex-community/flux2-klein-4b](https://huggingface.co/hex-community/flux2-klein-4b).
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
 `--attention`, `--mlp`, `--importance`, `--like` para repetir la receta de otro HNF); ver
