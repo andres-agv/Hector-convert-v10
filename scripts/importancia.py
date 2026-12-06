@@ -60,14 +60,21 @@ def main():
     def sufijo(modulo):
         partes = modulo.split('.')
         return '.'.join(partes[partes.index('layers'):]) if 'layers' in partes else partes[-1]
+    # Solo las capas del texto y la cabeza: un modelo multimodal trae también las de sus torres.
+    del_texto = {id(m) for m in capas.modules()}
     lineales = [(n, m) for n, m in modelo.named_modules() if isinstance(m, torch.nn.Linear)
-                and ('.layers.' in n or n == 'lm_head')]
+                and (id(m) in del_texto or n.endswith('lm_head'))]
     for nombre, modulo in lineales:
         buscado = sufijo(nombre) + '.weight'
         candidatos = [k for k in nombres if k == buscado or k.endswith('.' + buscado)]
-        if nombre == 'lm_head':
+        if nombre.endswith('lm_head'):
             candidatos = [k for k in nombres if k == 'lm_head.weight']
+            if not candidatos:
+                continue                  # cabeza compartida con el embedding: no es otra matriz
         candidatos = [k for k in candidatos if '.visual.' not in k and not k.startswith('mtp')]
+        # Las torres de visión y audio (Gemma) también tienen `layers.N…`: manda el texto.
+        if len(candidatos) > 1:
+            candidatos = [k for k in candidatos if 'language_model' in k] or candidatos
         if len(candidatos) != 1:
             raise SystemExit('%s: no sé qué peso del checkpoint es (%s)' % (nombre, candidatos))
         peso_de[nombre] = candidatos[0]
