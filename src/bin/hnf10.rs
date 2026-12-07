@@ -44,8 +44,10 @@ enum Command {
         #[arg(long)] ple: Option<String>,
         /// Denso: escalón del embedding, hq8 (por defecto) o hq52.
         #[arg(long)] embedding: Option<String>,
-        /// Denso: escalón de la atención, hq8 (por defecto) o hq52.
+        /// Denso: escalón de la atención, hq8 (por defecto), hq52 o hq44.
         #[arg(long)] attention: Option<String>,
+        /// Denso: escalón solo de attn.v_proj (hq8, hq52 o hq44); pisa a --attention para esa matriz.
+        #[arg(long)] attention_v: Option<String>,
         /// Denso: escalón de la MLP entera; por defecto, el del perfil (HQ44 en el compacto).
         #[arg(long)] mlp: Option<String>,
         /// Denso: escalón solo del mlp.down; pisa a --mlp para esa matriz.
@@ -132,11 +134,11 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Convert { model, out, vision, compacto, ple, embedding, attention, mlp, mlp_down, like, dense_hq8, importance, escalones, commit, threads } => {
+        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, importance, escalones, commit, threads } => {
             rayon_threads(threads)?;
             if helios_convert_v10::qimage21::is_qimage21(&model) {
                 // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
                     "Qwen-Image-2.1 elige formato con --escalones (text, dit, io o todo) y lleva la visión siempre");
                 let levels = match &escalones {
@@ -150,7 +152,7 @@ fn main() -> Result<()> {
             }
             if helios_convert_v10::flux2::is_flux2(&model) {
                 // FLUX.2 [klein], en formato diffusers: sus escalones van por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
                     "FLUX.2 elige formato con --escalones (text, dit, io o todo): las demás opciones no aplican");
                 let levels = match &escalones {
@@ -165,7 +167,7 @@ fn main() -> Result<()> {
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.
-                anyhow::ensure!(!compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
+                anyhow::ensure!(!compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                     "Qwen3.5 elige formato con --escalones: las opciones de Gemma no aplican");
                 let levels = match &escalones {
@@ -183,6 +185,7 @@ fn main() -> Result<()> {
                 // La receta de otro fichero, si se pide. Los flags explicitos pisan lo que diga.
                 let (mut compacto, mut ple, mut embedding, mut attention, mut importance) =
                     (compacto, ple, embedding, attention, importance);
+                let mut attention_v = attention_v;
                 let (mut mlp, mut mlp_down) = (mlp, mlp_down);
                 if let Some(path) = &like {
                     let recipe = helios_convert_v10::file::open(path)?;
@@ -201,6 +204,7 @@ fn main() -> Result<()> {
                     if embedding.is_none() { embedding = value_of("embedding"); }
                     // «atencion» es la clave que escribieron los HNF de la primera tanda.
                     if attention.is_none() { attention = value_of("attention").or_else(|| value_of("atencion")); }
+                    if attention_v.is_none() { attention_v = value_of("attention_v"); }
                     let propio = |x: &String| x != "from profile" && x != "del perfil";
                     if mlp.is_none() { mlp = value_of("mlp").filter(propio); }
                     if mlp_down.is_none() { mlp_down = value_of("mlp_down").filter(propio); }
@@ -227,6 +231,11 @@ fn main() -> Result<()> {
                     Some("hq52") => Ok(helios_convert_v10::gemma4_dense::Level::Hq52),
                     Some(otro) => Err(anyhow::anyhow!("{otro}: solo hq8 o hq52")),
                 };
+                // La atención admite además HQ44, como en el 26B.
+                let attention_level = |v: &Option<String>| match canon(v).as_deref() {
+                    Some("hq44") => Ok(helios_convert_v10::gemma4_dense::Level::Hq44),
+                    _ => level(v),
+                };
                 let mlp_level = |v: &Option<String>| match canon(v).as_deref() {
                     None => Ok(helios_convert_v10::gemma4_dense::Mlp::FromProfile),
                     Some("hq44") => Ok(helios_convert_v10::gemma4_dense::Mlp::FromProfile),
@@ -239,13 +248,14 @@ fn main() -> Result<()> {
                     mlp: chosen_mlp,
                     mlp_down: if mlp_down.is_some() { mlp_level(&mlp_down)? } else { chosen_mlp },
                     model: &model, out: &out, vision, commit: &commit, ple: ple_table,
-                    embedding: level(&embedding)?, attention: level(&attention)?,
+                    embedding: level(&embedding)?, attention: attention_level(&attention)?,
+                    attention_v: if attention_v.is_some() { Some(attention_level(&attention_v)?) } else { None },
                     importance: importance.as_deref(),
                     profile: if compacto { helios_convert_v10::gemma4_dense::Profile::Compacto } else { helios_convert_v10::gemma4_dense::Profile::Q8 } })?;
                 println!("listo: {}, identidad {}", out.display(), hex(&identity));
                 return Ok(());
             }
-            anyhow::ensure!(!vision && !compacto && ple.is_none() && embedding.is_none() && attention.is_none()
+            anyhow::ensure!(!vision && !compacto && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                 && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                 "en el MoE la visión se añade con add-vision y el perfil va con --dense-hq8");
             let dense = if dense_hq8 { helios_convert_v10::moe_experimental::DenseFormat::Hq8 } else { helios_convert_v10::moe_experimental::DenseFormat::Hq44 };

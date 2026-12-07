@@ -176,29 +176,45 @@ cadena, 5 bytes (u32 longitud + datos). Sirven para parámetros de procedencia y
 de configuración que todavía no tienen sitio en `TNIH`. Cada clave tiene una sola autoridad: si
 está en `TNIH`, no puede repetirse aquí.
 
-Las marcas del chat (familias Qwen3.5 y Qwen4, desde el 2026-12-05) son cadenas de la
-configuración. Con ellas el motor escribe una conversación cuando no le llega formateada con la
-plantilla Jinja; sin ellas usa las de la familia Qwen3.5, que eran las que llevaba escritas.
-Las escribe el conversor tras comprobar que la plantilla las usa:
+Las marcas del chat son cadenas de la configuración: la familia Qwen3.5 y el Qwen4 desde el
+2026-12-05, y Gemma 4 desde el 2026-12-07. Con ellas el motor escribe una conversación cuando no
+le llega formateada con la plantilla Jinja; sin ellas usa las de la familia Qwen3.5, que eran las
+que llevaba escritas. El conversor las escribe tras comprobar que la plantilla las usa. Las de
+Gemma 4 salen del `tokenizer_config.json` del checkpoint, que las nombra (`sot_token`,
+`eot_token`, `soc_token`, `eoc_token`, `image_token`, `audio_token`; `src/chat.rs`). Qwen no las
+trae ahí, así que las suyas van escritas en el conversor (`chat_marks` en `src/qwen35.rs`):
 
-| clave | Qwen3.5/3.6 | Qwen4 |
-|---|---|---|
-| `chat_turn_open`, `chat_turn_close` | `<\|im_start\|>`, `<\|im_end\|>` | igual |
-| `chat_think_open`, `chat_think_close` | `<think>`, `</think>` | igual |
-| `chat_assistant_thinking` | `<think>\n` | `<think>` |
-| `chat_assistant_no_thinking` | `<think>\n\n</think>\n\n` | `<think></think>` |
-| `chat_system_thinking`, `chat_system_no_thinking` | (no hay) | `Reasoning effort is set to high.`, `… off.` |
+| clave | Qwen3.5/3.6 | Qwen4 | Gemma 4 |
+|---|---|---|---|
+| `chat_turn_open`, `chat_turn_close` | `<\|im_start\|>`, `<\|im_end\|>` | igual | `<\|turn>`, `<turn\|>` |
+| `chat_think_open`, `chat_think_close` | `<think>`, `</think>` | igual | `<\|channel>`, `<channel\|>` |
+| `chat_assistant_role` | `assistant` | igual | `model` |
+| `chat_assistant_thinking` | `<think>\n` | `<think>` | (vacía) |
+| `chat_assistant_no_thinking` | `<think>\n\n</think>\n\n` | `<think></think>` | de la plantilla: `<\|channel>thought\n<channel\|>` en el 12B, vacía en E2B y E4B |
+| `chat_system_thinking`, `chat_system_no_thinking` | (no hay) | `Reasoning effort is set to high.`, `… off.` | (no hay) |
+| `chat_image` | `<\|vision_start\|><\|image_pad\|><\|vision_end\|>` | igual | `<\|image\|>` |
+| `chat_audio` | (no hay) | (no hay) | `<\|audio\|>` |
 
-`chat_assistant_*` va tras `<|im_start|>assistant\n`, con presupuesto para pensar o sin él;
-`chat_system_*`, si está, es un turno `system` al principio de la conversación.
+Un turno es `chat_turn_open` + rol + `\n` + contenido + `chat_turn_close` + `\n`.
+`chat_assistant_*` va tras el turno que abre la respuesta (`<|im_start|>assistant\n`,
+`<|turn>model\n`), con presupuesto para pensar o sin él. Gemma 4 escribe también las vacías: una
+clave que falta quiere decir «la de Qwen3.5». En Gemma, `chat_assistant_thinking` va vacía (pensar
+se pide con `<|think|>` en el system) y `chat_assistant_no_thinking` es lo que la plantilla escribe
+en su bloque `if not enable_thinking` al abrir la respuesta: el 12B, un pensamiento vacío; el E2B
+y el E4B, nada. Si ahí hay algo que no es un pensamiento entero, la conversión para. `chat_system_*`, si está, es un turno `system` al
+principio de la conversación (Qwen4). Gemma 4 no las lleva: su `<|think|>` va dentro del primer
+turno `system`, delante del `system` de la conversación, y eso lo resuelve el motor.
 
-**Pendiente: Gemma 4 no las escribe.** Ni la conversión del MoE (`src/convert.rs`) ni la de los
-densos (`src/gemma4_dense.rs`), ni la migración desde HNFv9: el motor formatea Gemma con su
-formateador propio, escrito a mano (`format_gemma4_chat`), con reglas que una lista de marcas no
-recoge todavía (no admite un `system` a mitad de conversación y lo funde con el primer turno).
-Una familia nueva que el motor vaya a formatear con su formato propio tiene que escribir sus
-marcas (ver `chat_marks` en `src/qwen35.rs`): sin ellas el motor usa las de Qwen3.5, que no
-serán las suyas.
+`chat_image` y `chat_audio` son lo que el prompt lleva en el sitio de una imagen o de un audio
+(el procesador lo expande luego a los tokens del adjunto). Van con o sin visión: son de la
+plantilla, y si el fichero ve lo dice su componente. `add-vision` añade las de Gemma a un HNF que
+no las tenga, y la migración desde HNFv9 las escribe si se le da `--template` (lee el
+`tokenizer_config.json` de la misma carpeta).
+
+La visión del 12B («unified», embebedor sin torre) aún no va en HNFv10: el motor lee la
+configuración del embebedor del JSON de un HNFv9 (`arch = gemma4_unified_vision` en el bloque
+de visión) y en el v10 las propiedades solo llegan a la configuración del texto. El 12B se
+convierte sin `--vision` hasta que el motor la lea.
 
 ## 11. Inventario de la configuración del 26B (2026-11-02)
 
@@ -617,3 +633,44 @@ Propiedades de la configuración, las del Turbo:
 
 Escalones con `--escalones`: `text`, `dit`, `io` y `todo`, como §18. HQ8 (`todo=hq8`): 17,5 GB.
 HQ44 (`todo=hq8,text=hq44,dit=hq44`): ver el README.
+
+## 20. Gemma 4 12B («unified»): conversión y reparto de bits (2026-12-07)
+
+`google/gemma-4-12B-it` (`model_type` `gemma4_unified`) entra por la conversión densa: es el mismo
+decoder que el E2B y el E4B, sin PLE, con 48 capas (40 deslizantes y 8 globales, estas con K = V y
+cabezas de 512) y un embebedor de imagen sin torre. De momento va sin visión (§10). Las marcas del
+chat salen de su `tokenizer_config.json` y de la plantilla (§10). La importancia de sus `mlp.down`
+es la del v9.1, `data/hqs_v4/importance-down` (48 × 15.360).
+
+| variante | receta | tamaño |
+|---|---|---:|
+| compacto | `--compacto --importance …`: atención y embedding HQ8, MLP HQ44 | 8,68 GB |
+| tipo Q4_K_M | además `--attention hq44 --attention-v hq52 --embedding hq52 --mlp-down hq52` | 7,60 GB |
+
+La segunda copia el reparto del Q4_K_M de llama.cpp para este modelo: Q4_K en q, k, o, gate y up, y
+Q6_K en v y down (HQ44 donde va Q4_K, HQ52 donde va Q6_K). `--attention hq44` y `--attention-v`
+son de este día. En Héctor, el compacto carga en 21 s con `--ctx auto` (13.312) en la 4070 Ti y va a
+42 tok/s.
+
+Acierto del token más probable con el prefijo correcto contra transformers (pesos bf16, cada capa
+en fp32 mientras calcula), en las primeras 1.024 posiciones de `corpus_tecnico`, `corpus_narrativa`,
+`ficha_qwen4.txt` y `codigo_encoding.txt` (estos dos, de los textos de calibración del Qwen3.5 9B),
+3.550 posiciones con `<bos>`:
+
+| variante | técnico | narrativa | ficha | código | total |
+|---|---:|---:|---:|---:|---:|
+| compacto | 72,5 % | 61,7 % | 84,0 % | 82,6 % | **75,8 %** |
+| tipo Q4_K_M | 57,7 % | 53,7 % | 70,0 % | 76,0 % | 65,4 % |
+
+McNemar, 552 posiciones que solo acierta el compacto frente a 183: p = 7,8e-44, y p < 1e-6 en cada
+texto por separado. **Bajar la atención a 4 bits cuesta 10 puntos**, como en el E4B y el 26B (§16):
+el GGUF ahorra en la atención y en Héctor eso no sale a cuenta.
+
+Los aciertos son más bajos que en el E4B porque el modelo «it» está muy indeciso con texto suelto:
+la perplejidad de la propia referencia va de 217 a 726 según el texto. Donde la referencia da más
+de 0,5 a su primer token (2.545 posiciones), el compacto coincide en el 87,1 % y el tipo Q4_K_M en
+el 78,9 %. Queda sin saber cuánto de ese 13 % es del formato y cuánto del motor: haría falta un HNF
+casi sin pérdida, y en HQ8 entero ocupa 12,65 GB, que no cabe en la 4070 Ti.
+
+La referencia corre en 22 GB de RAM: los pesos de las capas se quedan en el safetensors mapeado y
+cada capa pasa a fp32 solo mientras calcula (unos 2 minutos por 1.024 posiciones en 16 hilos).

@@ -11,7 +11,7 @@ lleva escrito.
 
 | Familia | `model_type` | Notas |
 |---|---|---|
-| Gemma 4 | cualquier otro | MoE 26B (`text_config.enable_moe_block`) y densos E2B y E4B, con su torre visual |
+| Gemma 4 | cualquier otro | MoE 26B (`text_config.enable_moe_block`), densos E2B y E4B con su torre visual, y el 12B («unified», de momento sin visión) |
 | Qwen3.5 / 3.6 | `qwen3_5`, `qwen3_5_moe` | densos y MoE (35B-A3B), con `--vision` |
 | Qwen4 MoE | `qwen4_moe` | hyper-connections, PLE de n-gramas y su tabla, indexador QSA |
 | FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |
@@ -87,7 +87,7 @@ target/release/hnf10 convert --model Qwen-Image-2.1-Turbo/ --out hex-image-2.1-t
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
-`--attention`, `--mlp`, `--importance`, `--like` para repetir la receta de otro HNF); ver
+`--attention`, `--attention-v`, `--mlp`, `--importance`, `--like` para repetir la receta de otro HNF); ver
 `hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `compare` y,
 para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
 
@@ -101,7 +101,8 @@ Lo que tiene que llevar la conversión de una familia nueva para que el HNF qued
 3. **Configuración**: lo que el motor necesita y no se ve en los tensores, como propiedades.
 4. **Tokenizer y plantilla**: el HTF y `chat_template.jinja` tal cual.
 5. **Marcas del chat** (`chat_*`, `docs/HNFV10.md` §10) comprobadas contra la plantilla. Sin
-   ellas el motor usa las de Qwen3.5. **Gemma 4 aún no las escribe** (pendiente).
+   ellas el motor usa las de Qwen3.5. También la marca de imagen (`chat_image`) y, si hay, la de
+   audio (`chat_audio`). Si el `tokenizer_config.json` las nombra (Gemma 4), salen de ahí.
 6. **Pruebas** del mapeo y del recuento, y la familia en la tabla de arriba.
 
 ## Documentación

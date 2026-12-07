@@ -1,4 +1,5 @@
-//! Conversión directa de Gemma 4 densa (E2B, E4B) de safetensors a HNFv10.
+//! Conversión directa de Gemma 4 densa (E2B, E4B y el 12B «unified», este sin visión) de
+//! safetensors a HNFv10.
 //!
 //! Dos perfiles. `Q8`: toda matriz con columnas múltiplo de 256 (atención, MLP, embedding, PLE y
 //! sus proyecciones) en HQ8, para GPUs con VRAM de sobra; HQ8 sustituye a HQ62, descartado el
@@ -28,14 +29,17 @@ pub enum Profile { Q8, Compacto }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ple { FromProfile, Hq52, Hq8 }
 
-/// Escalón de las piezas que el perfil deja en HQ8 y se pueden bajar una muesca. El motor
-/// lee HQ52 tanto en matmul como en embedding (`register_kernels.cpp`), y el Q4_K_M de
-/// Unsloth las lleva aún más abajo, así que merece medirse (docs/HQS_FORMATOS.md).
+/// Escalón de las piezas que el perfil deja en HQ8 y se pueden bajar. El motor lee HQ52 tanto
+/// en matmul como en embedding (`register_kernels.cpp`), y el Q4_K_M de Unsloth las lleva aún más
+/// abajo, así que merece medirse (docs/HQS_FORMATOS.md). HQ44 solo vale para la atención: el
+/// 26B ya la lleva así; en el embedding no se ha probado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level { Hq8, Hq52 }
+pub enum Level { Hq8, Hq52, Hq44 }
 
 impl Level {
-    fn dtype(self) -> &'static str { match self { Level::Hq8 => "hq8", Level::Hq52 => "hq52" } }
+    fn dtype(self) -> &'static str {
+        match self { Level::Hq8 => "hq8", Level::Hq52 => "hq52", Level::Hq44 => crate::hqs::v4::DTYPE }
+    }
 }
 
 /// Escalón de la MLP, que en el compacto va en HQ44. `down` se elige aparte porque es la
@@ -56,6 +60,9 @@ pub struct Options<'a> {
     pub ple: Ple,
     pub embedding: Level,
     pub attention: Level,
+    /// `attn.v_proj` aparte del resto de la atención, como el Q4_K_M, que le da Q6_K con el
+    /// resto en Q4_K. `None`: el de la atención.
+    pub attention_v: Option<Level>,
     pub mlp: Mlp,
     pub mlp_down: Mlp,
     pub vision: bool,
@@ -99,6 +106,7 @@ fn storage(o: &Options, canonical: &str, hint: QuantHint, shape: &[usize]) -> &'
         return if down { o.mlp_down.dtype(from_profile) } else { o.mlp.dtype(from_profile) };
     }
     if embedding { return o.embedding.dtype(); }
+    if canonical.ends_with(".attn.v_proj.weight") { return o.attention_v.unwrap_or(o.attention).dtype(); }
     if canonical.contains(".attn.") { return o.attention.dtype(); }
     from_profile
 }
@@ -178,9 +186,16 @@ impl Write for Hashing<'_> {
 
 pub fn convert(o: &Options) -> Result<[u8; 16]> {
     ensure!(!o.out.exists(), "{} ya existe", o.out.display());
+    ensure!(o.embedding != Level::Hq44, "el embedding en HQ44 no se ha probado en el motor: hq8 o hq52");
     let root: serde_json::Value = serde_json::from_slice(&std::fs::read(o.model.join("config.json"))?)?;
-    ensure!(root["model_type"] == "gemma4", "requiere un checkpoint Gemma 4");
+    // «unified» es el 12B: el mismo decoder (sin PLE y con K = V en las capas globales) y un
+    // embebedor de imagen sin torre en vez de la torre del E2B y el E4B.
+    let unified = root["model_type"] == "gemma4_unified";
+    ensure!(root["model_type"] == "gemma4" || unified, "requiere un checkpoint Gemma 4");
     ensure!(root["text_config"]["enable_moe_block"] != true, "es un MoE: usa la conversión del MoE");
+    // El motor solo lee la configuración del embebedor del 12B de un HNFv9 (JSON): en el v10 no
+    // le llega, así que de momento el 12B se convierte sin visión.
+    ensure!(!(unified && o.vision), "la visión del 12B («unified») aún no va en HNFv10: el motor no lee su configuración; convierte sin --vision");
     let mapper = Gemma4Mapper::from_model_path(o.model, &root)?;
     let reader = SafetensorReader::from_folder(o.model)?;
 
@@ -211,8 +226,6 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     if let Some(t) = &tower { config = append_vision(&config, &t.hints)?; }
     let tokenizer = crate::htf::build_htf(o.model)?;
     ensure!(tokenizer.len() > 64, "falta el tokenizer");
-    // Pendiente: las marcas del chat (`chat_*`, docs/HNFV10.md §10), que la familia Qwen ya
-    // escribe (`qwen35::chat_marks`). El motor formatea Gemma con su formateador propio.
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();
     let base_id = crate::base_id::compute(o.model)?;
 
@@ -269,6 +282,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     if let Some(cap) = softcap {
         md.properties.push((3, Property { key: "final_logit_softcapping".into(), value: Value::Real(cap) }));
     }
+    // Las marcas del chat, con las de imagen y audio, comprobadas contra la plantilla.
+    if let Some(bytes) = &template {
+        crate::chat::push(&mut md, 3, crate::chat::gemma4_marks(bytes, &crate::chat::tokenizer_config(o.model)?)?);
+    }
     if let (Some(t), Some(w)) = (&tower, &written) { t.register(&mut md, w, 1, 3)?; }
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
@@ -277,6 +294,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         Property { key: "ple".into(), value: Value::Str(match o.ple { Ple::FromProfile => "from profile", Ple::Hq52 => "hq52", Ple::Hq8 => "hq8" }.into()) },
         Property { key: "embedding".into(), value: Value::Str(o.embedding.dtype().into()) },
         Property { key: "attention".into(), value: Value::Str(o.attention.dtype().into()) },
+        Property { key: "attention_v".into(), value: Value::Str(o.attention_v.unwrap_or(o.attention).dtype().into()) },
         Property { key: "mlp".into(), value: Value::Str(o.mlp.dtype("from profile").into()) },
         Property { key: "mlp_down".into(), value: Value::Str(o.mlp_down.dtype("from profile").into()) },
         Property { key: "base_id".into(), value: Value::Str(base_id) },

@@ -313,6 +313,7 @@ fn skipped(name: &str) -> bool {
 /// |---|---|---|
 /// | `chat_turn_open`, `chat_turn_close` | `<\|im_start\|>`, `<\|im_end\|>` | igual |
 /// | `chat_think_open`, `chat_think_close` | `<think>`, `</think>` | igual |
+/// | `chat_assistant_role` | `assistant` | igual |
 /// | `chat_assistant_thinking` | `<think>\n` | `<think>` |
 /// | `chat_assistant_no_thinking` | `<think>\n\n</think>\n\n` | `<think></think>` |
 /// | `chat_system_thinking`, `chat_system_no_thinking` | — | «Reasoning effort is set to high.» / «… off.» |
@@ -323,7 +324,7 @@ fn skipped(name: &str) -> bool {
 /// plantilla, si viene, escribe esas marcas: si no, mejor parar que guardar otras.
 pub fn chat_marks(qwen4: bool, template: Option<&[u8]>) -> Result<Vec<(&'static str, &'static str)>> {
     let mut marks = vec![
-        ("chat_turn_open", "<|im_start|>"), ("chat_turn_close", "<|im_end|>"),
+        ("chat_turn_open", "<|im_start|>"), ("chat_turn_close", "<|im_end|>"), ("chat_assistant_role", "assistant"),
         ("chat_think_open", "<think>"), ("chat_think_close", "</think>"),
     ];
     let checks: &[&str] = if qwen4 {
@@ -769,6 +770,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     for (key, value) in chat_marks(qwen4, template.as_deref())? {
         properties.push((key, Value::Str(value.into())));
     }
+    // Lo que el prompt lleva en el sitio de una imagen, con o sin visión: es de la plantilla.
+    properties.push(crate::chat::mark("chat_image", crate::chat::QWEN_IMAGE, template.as_deref())?);
     if qwen4 {
         // Lo del Qwen4 que el motor necesita y no se ve en los tensores.
         let listed = |values: &[i64]| Value::Str(values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));

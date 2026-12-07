@@ -182,6 +182,15 @@ pub fn add_vision(from: &Path, model: &Path, to: &Path, commit: &str) -> Result<
     ensure!(md.components.iter().all(|c| c.kind != kind::VISION), "{} ya tiene visión", from.display());
     let text_id = md.components.iter().find(|c| c.kind == kind::TEXT).context("sin componente de texto")?.id;
     let config_index = md.components.iter().position(|c| c.kind == kind::CONFIG).context("sin configuración")?;
+    // La plantilla que ya lleva el fichero, para las marcas del chat que le falten.
+    let template = match md.components.iter().find(|c| c.kind == kind::TEMPLATE) {
+        Some(c) => {
+            let mut b = vec![0u8; usize::try_from(c.payload_size)?];
+            src.read_exact_at(&mut b, c.payload_offset)?;
+            Some(b)
+        }
+        None => None,
+    };
 
     let tower = Tower::plan(model)?;
     let old_config = {
@@ -225,6 +234,12 @@ pub fn add_vision(from: &Path, model: &Path, to: &Path, commit: &str) -> Result<
     let written = tower.write(&mut builder)?;
     let config_id = md.components[config_index].id;
     tower.register(&mut md, &written, text_id, config_id)?;
+    // Un HNF de antes de las marcas del chat las gana aquí.
+    if let Some(bytes) = &template {
+        let missing: Vec<_> = crate::chat::gemma4_marks(bytes, &crate::chat::tokenizer_config(model)?)?.into_iter()
+            .filter(|(key, _)| md.properties.iter().all(|(_, p)| p.key != *key)).collect();
+        crate::chat::push(&mut md, config_id, missing);
+    }
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let identity = md.identity();

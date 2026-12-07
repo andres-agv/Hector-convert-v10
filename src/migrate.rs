@@ -151,6 +151,11 @@ pub fn migrate(from: &Path, to: &Path, template: Option<&Path>, commit: &str) ->
         md.components.push(component(4, kind::TEMPLATE, false, "chat_template.jinja", offset, bytes.len() as u64, count, 0, 0, hash));
     }
     md.properties.push((3, Property { key: "final_logit_softcapping".into(), value: Value::Real(softcap) }));
+    // Las marcas del chat, del tokenizer_config.json que acompaña a la plantilla en el checkpoint.
+    if let (Some(bytes), Some(path)) = (&template_bytes, template) {
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        crate::chat::push(&mut md, 3, crate::chat::gemma4_marks(bytes, &crate::chat::tokenizer_config(dir)?)?);
+    }
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     // Procedencia: conversión v9, captura, refinado y sellado si los hubo, y esta migración.
