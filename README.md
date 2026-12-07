@@ -11,7 +11,7 @@ lleva escrito.
 
 | Familia | `model_type` | Notas |
 |---|---|---|
-| Gemma 4 | cualquier otro | MoE 26B (`text_config.enable_moe_block`), densos E2B y E4B con su torre visual, y el 12B («unified», de momento sin visión) |
+| Gemma 4 | cualquier otro | MoE 26B (`text_config.enable_moe_block`), densos E2B y E4B con su torre visual, y el 12B («unified», con su embebedor de imagen sin torre) |
 | Qwen3.5 / 3.6 | `qwen3_5`, `qwen3_5_moe` | densos y MoE (35B-A3B), con `--vision` |
 | Qwen4 MoE | `qwen4_moe` | hyper-connections, PLE de n-gramas y su tabla, indexador QSA |
 | FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |

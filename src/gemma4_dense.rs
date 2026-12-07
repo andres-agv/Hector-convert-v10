@@ -1,5 +1,5 @@
-//! Conversión directa de Gemma 4 densa (E2B, E4B y el 12B «unified», este sin visión) de
-//! safetensors a HNFv10.
+//! Conversión directa de Gemma 4 densa (E2B, E4B y el 12B «unified») de safetensors a HNFv10.
+//! Con `vision`, la torre (E2B, E4B) o el embebedor sin torre (12B) va en el mismo fichero.
 //!
 //! Dos perfiles. `Q8`: toda matriz con columnas múltiplo de 256 (atención, MLP, embedding, PLE y
 //! sus proyecciones) en HQ8, para GPUs con VRAM de sobra; HQ8 sustituye a HQ62, descartado el
@@ -9,7 +9,7 @@
 //! y su xxh3-128 se calcula mientras se escribe, como en la conversión del MoE.
 use crate::file::{open, verify_tensors, Builder};
 use crate::format::align_up;
-use crate::hints::binary::{append_vision, build_execution_hints_binary};
+use crate::hints::binary::build_execution_hints_binary;
 use crate::mapping::gemma4::Gemma4Mapper;
 use crate::mapping::{ModelMapper, QuantHint};
 use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
@@ -192,9 +192,6 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let unified = root["model_type"] == "gemma4_unified";
     ensure!(root["model_type"] == "gemma4" || unified, "requiere un checkpoint Gemma 4");
     ensure!(root["text_config"]["enable_moe_block"] != true, "es un MoE: usa la conversión del MoE");
-    // El motor solo lee la configuración del embebedor del 12B de un HNFv9 (JSON): en el v10 no
-    // le llega, así que de momento el 12B se convierte sin visión.
-    ensure!(!(unified && o.vision), "la visión del 12B («unified») aún no va en HNFv10: el motor no lee su configuración; convierte sin --vision");
     let mapper = Gemma4Mapper::from_model_path(o.model, &root)?;
     let reader = SafetensorReader::from_folder(o.model)?;
 
@@ -222,7 +219,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let softcap = root["text_config"]["final_logit_softcapping"].as_f64();
     let tower = if o.vision { Some(Tower::plan(o.model)?) } else { None };
     let mut config = build_execution_hints_binary(&text)?;
-    if let Some(t) = &tower { config = append_vision(&config, &t.hints)?; }
+    if let Some(t) = &tower { config = t.config(&config)?; }
     let tokenizer = crate::htf::build_htf(o.model)?;
     ensure!(tokenizer.len() > 64, "falta el tokenizer");
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();

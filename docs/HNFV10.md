@@ -211,10 +211,15 @@ plantilla, y si el fichero ve lo dice su componente. `add-vision` añade las de 
 no las tenga, y la migración desde HNFv9 las escribe si se le da `--template` (lee el
 `tokenizer_config.json` de la misma carpeta).
 
-La visión del 12B («unified», embebedor sin torre) aún no va en HNFv10: el motor lee la
-configuración del embebedor del JSON de un HNFv9 (`arch = gemma4_unified_vision` en el bloque
-de visión) y en el v10 las propiedades solo llegan a la configuración del texto. El 12B se
-convierte sin `--vision` hasta que el motor la lea.
+La visión del 12B («unified», embebedor sin torre) va desde el 2026-12-07 como componente VISION
+con sus 10 tensores en FP16 y su configuración como **propiedades de ese componente**: `arch` =
+`gemma4_unified_vision`, `model_patch_size`, `patch_dim`, `mm_posemb_size`, `num_soft_tokens`,
+`text_hidden_size`, `mm_embed_dim`, `output_proj_dims`, `rms_norm_eps`, los ids de imagen (`image`,
+`boi`, `eoi`, `pad`) y el resto de los hints del embebedor. No lleva registro binario de visión en
+el TNIH: la ficha binaria es la de la torre del E2B y no sabe describirlo. El motor pone las
+propiedades de un componente VISION en la configuración de visión, y las de AUDIO en la de audio
+(`open_hnf10`); con un motor anterior a ese cambio un 12B con visión no abre, porque
+`rms_norm_eps` quedaría dos veces en la configuración del texto.
 
 ## 11. Inventario de la configuración del 26B (2026-11-02)
 
@@ -638,7 +643,8 @@ HQ44 (`todo=hq8,text=hq44,dit=hq44`): ver el README.
 
 `google/gemma-4-12B-it` (`model_type` `gemma4_unified`) entra por la conversión densa: es el mismo
 decoder que el E2B y el E4B, sin PLE, con 48 capas (40 deslizantes y 8 globales, estas con K = V y
-cabezas de 512) y un embebedor de imagen sin torre. De momento va sin visión (§10). Las marcas del
+cabezas de 512) y un embebedor de imagen sin torre, que `--vision` escribe como componente con sus
+propiedades (§10, 100 MB en FP16). El audio (una proyección) aún no se convierte. Las marcas del
 chat salen de su `tokenizer_config.json` y de la plantilla (§10). La importancia de sus `mlp.down`
 es la del v9.1, `data/hqs_v4/importance-down` (48 × 15.360).
 
@@ -722,7 +728,8 @@ el 12B cabe en 22 GB de RAM.
   que el GGUF.
 - `v` es la matriz que más rinde por bit, como ya sabía el Q4_K_M, que se la sube a Q6_K.
 - En Héctor (4070 Ti) carga en 18 s con `--ctx auto` (96k de contexto) y va a 43-47 tok/s. El
-  embedding en HQ44 lo lee el motor desde el 26B. `--attention fp16` existe para estas
+  embedding en HQ44 lo lee el motor desde el 26B.
+- Con `--vision`, 7,22 GB: los mismos tensores de texto y el embebedor de imagen. `--attention fp16` existe para estas
 pruebas: sirve para ver cuánto pierde la atención cuantizada, no para distribuirse.
 
 La referencia corre en 22 GB de RAM: los pesos de las capas se quedan en el safetensors mapeado y

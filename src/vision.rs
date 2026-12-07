@@ -8,6 +8,7 @@
 use crate::file::{open, verify_tensors, Builder};
 use crate::format::{align_up, xxh3_128};
 use crate::hints::binary::append_vision;
+use crate::mapping::gemma4_unified_vision::Gemma4UnifiedVisionMapper;
 use crate::mapping::gemma4_vision::Gemma4VisionMapper;
 use crate::mapping::ModelMapper;
 use crate::metadata::{kind, step, Component, MemoryFormula, Metadata, Property, Step, Tensor, Value};
@@ -57,11 +58,27 @@ fn memory(hints: &serde_json::Value) -> Result<(MemoryFormula, u64)> {
     Ok((formula, at_max))
 }
 
-/// La torre visual de un checkpoint de Gemma 4, lista para escribirse como componente VISION.
-/// La usan `add_vision` (sobre un HNF de texto ya hecho) y la conversión densa (en el mismo paso).
+/// Memoria de trabajo del embebedor del 12B (`Gemma4UnifiedEmbedder` del motor), por soft token,
+/// que es un parche de `model_patch_size`²: los píxeles en FP32, FP16 y normalizados, dos enteros
+/// de posición, y tres filas del ancho del texto en FP16 (parche, posición y la de trabajo).
+fn memory_unified(hints: &serde_json::Value) -> Result<(MemoryFormula, u64)> {
+    let get = |k: &str| hints[k].as_u64().with_context(|| format!("falta {k} en los hints de visión"));
+    let (patch_dim, hidden, max) = (get("patch_dim")?, get("text_hidden_size")?, get("num_soft_tokens")?);
+    let per = (patch_dim * (4 + 2 + 2) + 8 + hidden * 2 * 3) as f64;
+    let formula = MemoryFormula { fixed: 0, terms: vec![(PATCHES, 1, per)], maxima: vec![(IMAGES, 1), (PATCHES, max)] };
+    Ok((formula, (per * max as f64).ceil() as u64))
+}
+
+/// La visión de un checkpoint de Gemma 4, lista para escribirse como componente VISION: la torre
+/// del E2B, el E4B y el 26B, o el embebedor sin torre del 12B («unified»). La usan `add_vision`
+/// (sobre un HNF de texto ya hecho) y la conversión densa (en el mismo paso).
 pub struct Tower {
-    /// Hints de visión para el TNIH (`append_vision`).
+    /// Hints de visión. Los de la torre van al TNIH (`append_vision`); los del embebedor del 12B
+    /// no tienen sitio en el binario y van como propiedades del propio componente de visión,
+    /// que el motor pone en la configuración de visión (`Tower::config`).
     pub hints: serde_json::Value,
+    /// El embebedor del 12B: sin registro binario de visión, con propiedades en su componente.
+    pub unified: bool,
     reader: SafetensorReader,
     /// (nombre canónico, nombre en el checkpoint, capa), globales primero y luego capa a capa.
     planned: Vec<(String, String, Option<usize>)>,
@@ -85,16 +102,21 @@ pub struct Written {
 impl Tower {
     pub fn plan(model: &Path) -> Result<Self> {
         let root: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
-        let mapper = Gemma4VisionMapper::from_model_path(model, &root)?;
+        let unified = root["model_type"] == "gemma4_unified";
+        let mapper: Box<dyn ModelMapper> = if unified {
+            Box::new(Gemma4UnifiedVisionMapper::from_model_path(model, &root)?)
+        } else {
+            Box::new(Gemma4VisionMapper::from_model_path(model, &root)?)
+        };
         let hints = mapper.execution_hints();
-        let (formula, scratch_bytes_at_max) = memory(&hints)?;
+        let (formula, scratch_bytes_at_max) = if unified { memory_unified(&hints)? } else { memory(&hints)? };
         let reader = SafetensorReader::from_folder(model)?;
         let mut planned: Vec<(String, String, Option<usize>)> = reader.iter_tensors()
             .filter_map(|(name, _)| mapper.map_tensor(name).map(|m| (m.canonical_name, name.to_string(), m.layer_idx)))
             .collect();
         planned.sort_by(|a, b| (a.2.map_or(-1, |l| l as i64), &a.0).cmp(&(b.2.map_or(-1, |l| l as i64), &b.0)));
-        ensure!(Some(planned.len()) == mapper.expected_tensor_count(),
-            "{} tensores de visión, se esperaban {:?}", planned.len(), mapper.expected_tensor_count());
+        let expected = if unified { Some(10) } else { mapper.expected_tensor_count() };
+        ensure!(Some(planned.len()) == expected, "{} tensores de visión, se esperaban {:?}", planned.len(), expected);
         let mut layout = Vec::with_capacity(planned.len());
         let mut end = 0u64;
         for (_, source_name, _) in &planned {
@@ -106,10 +128,35 @@ impl Tower {
             end = at + elements * 2;
         }
         let bidirectional = root["text_config"]["use_bidirectional_attention"].as_str().map(String::from);
-        Ok(Tower { hints, reader, planned, layout, size: end, formula, scratch_bytes_at_max, bidirectional })
+        Ok(Tower { hints, unified, reader, planned, layout, size: end, formula, scratch_bytes_at_max, bidirectional })
     }
 
     pub fn tensors(&self) -> usize { self.planned.len() }
+
+    /// La configuración TNIH con la visión: la torre añade su registro binario; el embebedor del 12B
+    /// la deja como está, porque su configuración va en las propiedades de su componente.
+    pub fn config(&self, hints: &[u8]) -> Result<Vec<u8>> {
+        if self.unified { Ok(hints.to_vec()) } else { append_vision(hints, &self.hints) }
+    }
+
+    /// Las propiedades del componente de visión del 12B: los hints del embebedor tal cual
+    /// (`arch` = `gemma4_unified_vision`, geometría, normas e ids de la imagen).
+    fn unified_properties(&self) -> Result<Vec<Property>> {
+        let object = self.hints.as_object().context("hints de visión sin forma de objeto")?;
+        let mut out = Vec::new();
+        for (key, value) in object {
+            if key == "dtype" { continue; }   // va en cada tensor
+            let value = match value {
+                serde_json::Value::Bool(b) => Value::Bool(*b),
+                serde_json::Value::String(s) => Value::Str(s.clone()),
+                serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Value::Int(n.as_i64().context("entero")?),
+                serde_json::Value::Number(n) => Value::Real(n.as_f64().context("real")?),
+                otro => anyhow::bail!("hint de visión {key} con un valor que no sé guardar: {otro}"),
+            };
+            out.push(Property { key: key.clone(), value });
+        }
+        Ok(out)
+    }
     pub fn weight_bytes(&self) -> u64 { self.layout.iter().map(|l| l.1).sum() }
 
     /// Escribe los pesos en FP16 como un payload nuevo del fichero.
@@ -160,10 +207,14 @@ impl Tower {
                 source_hash: written.hashes[i].1 });
         }
         md.memory.push(self.formula.clone());
-        md.components.push(Component { id: vision_id, kind: kind::VISION, required: false, name: "visión Gemma 4".into(),
+        let name = if self.unified { "visión Gemma 4 (embebedor del 12B)" } else { "visión Gemma 4" };
+        md.components.push(Component { id: vision_id, kind: kind::VISION, required: false, name: name.into(),
             payload_offset: written.at, payload_size: self.size, alignment: 4096, weight_bytes: self.weight_bytes(),
             memory: Some(md.memory.len() as u32 - 1), first_tensor: first, tensor_count: self.planned.len() as u32,
             depends_on: Some(text_id), composite: [0; 16], bytes_hash: [0; 16] });
+        if self.unified {
+            for p in self.unified_properties()? { md.properties.push((vision_id, p)); }
+        }
         // Cómo atiende el decoder a los soft tokens: «vision» (26B) los deja verse entre sí en las
         // capas deslizantes. TNIH no tiene campo para esto, así que va como propiedad tipada.
         if let Some(mode) = &self.bidirectional {
@@ -199,7 +250,7 @@ pub fn add_vision(from: &Path, model: &Path, to: &Path, commit: &str) -> Result<
         src.read_exact_at(&mut b, c.payload_offset)?;
         b
     };
-    let config = append_vision(&old_config, &tower.hints)?;
+    let config = tower.config(&old_config)?;
 
     // Los componentes que ya había, con sus mismos bytes; la configuración, ampliada.
     let mut builder = Builder::create(to)?;
