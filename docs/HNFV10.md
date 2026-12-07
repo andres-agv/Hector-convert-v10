@@ -666,11 +666,64 @@ McNemar, 552 posiciones que solo acierta el compacto frente a 183: p = 7,8e-44, 
 texto por separado. **Bajar la atención a 4 bits cuesta 10 puntos**, como en el E4B y el 26B (§16):
 el GGUF ahorra en la atención y en Héctor eso no sale a cuenta.
 
-Los aciertos son más bajos que en el E4B porque el modelo «it» está muy indeciso con texto suelto:
-la perplejidad de la propia referencia va de 217 a 726 según el texto. Donde la referencia da más
-de 0,5 a su primer token (2.545 posiciones), el compacto coincide en el 87,1 % y el tipo Q4_K_M en
-el 78,9 %. Queda sin saber cuánto de ese 13 % es del formato y cuánto del motor: haría falta un HNF
-casi sin pérdida, y en HQ8 entero ocupa 12,65 GB, que no cabe en la 4070 Ti.
+Los aciertos son más bajos que en el E4B por dos razones. El modelo «it» está muy indeciso con
+texto suelto: la perplejidad de la propia referencia va de 217 a 726 según el texto. Y **las capas
+globales del 12B amplifican cualquier error que les llegue**. Comparado el estado oculto tras cada
+capa con transformers (64 tokens), el error del motor crece 1,27× en cada capa global y 1,01× en las
+deslizantes. Con la atención en FP16 y con la MLP en HQ52 crece lo mismo, así que no viene de los
+pesos de esas capas. Tampoco es del motor: transformers en fp32 con un 5 % de ruido metido a la
+salida de la capa 0 da el mismo dibujo (1,32× en las globales, 1,14× en las deslizantes), y el E2B,
+con la misma prueba, no lo tiene (1,02× en sus globales). Sus logits de atención no son mayores que
+los del E2B (|q·k| máximo de 12-14 en las globales de los dos). Lo que sí cambia con los pesos es el
+error de entrada: el de las primeras capas sale de la MLP en HQ44 y baja a la mitad con HQ52.
+
+| variante | tamaño | técnico | narrativa | ficha | código | total |
+|---|---:|---:|---:|---:|---:|---:|
+| compacto (MLP HQ44) | 8,68 GB | 72,5 % | 61,7 % | 84,0 % | 82,6 % | 75,8 % |
+| MLP HQ52 (`--compacto --mlp hq52`) | 9,73 GB | 77,1 % | 79,7 % | 82,7 % | 81,0 % | **80,5 %** |
+
+La MLP en HQ52 gana al compacto con p = 2,1e-09 (470 posiciones contra 303), sobre todo en
+narrativa, y empata o pierde un poco en ficha y código.
+
+Frente al GGUF Q4_K_M de Unsloth (`unsloth/gemma-4-12b-it-GGUF`, 7,12 GB, con imatrix), corrido
+en llama.cpp `5c28615` con los mismos ids y el mismo árbitro (todas las posiciones de una pasada):
+
+| modelo | tamaño | técnico | narrativa | ficha | código | total | referencia segura |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unsloth Q4_K_M (llama.cpp) | 7,12 GB | 66,2 % | 69,4 % | 75,8 % | 77,6 % | 73,1 % | 85,2 % |
+| tipo Q4_K_M (Héctor) | 7,60 GB | 57,7 % | 53,7 % | 70,0 % | 76,0 % | 65,4 % | 78,9 % |
+| compacto | 8,68 GB | 72,5 % | 61,7 % | 84,0 % | 82,6 % | 75,8 % | 87,1 % |
+| MLP HQ52 | 9,73 GB | 77,1 % | 79,7 % | 82,7 % | 81,0 % | 80,5 % | 90,2 % |
+
+- El compacto gana al GGUF (p = 0,00049) con 1,56 GB más; la MLP en HQ52, con más margen
+  (p = 2,7e-24). En narrativa el GGUF le gana al compacto.
+- **Con el mismo reparto, el GGUF gana a nuestra copia** (p = 6,2e-22) con 0,5 GB menos. La
+  diferencia está en la calibración: su imatrix cubre todas las matrices y aquí solo hay importancia
+  para los `mlp.down` (la del v9.1). La atención y gate/up en HQ44 van sin calibrar, y en el Qwen3.5
+  9B (§17) la importancia de todas las matrices dio de 2 a 3 puntos.
+
+### Calibrado entero, al tamaño del GGUF
+
+Importancia de las 328 matrices con `scripts/importancia.py` sobre 8.192 tokens (fichas de Gemma
+4 12B y Qwen3.5 y documentación de Hex-core, ajenos a los cuatro textos de evaluación; cada
+documento empieza por `<bos>`). Queda en `/home/andres/Documentos/modelos/gemma-4-12B-calibracion/`.
+El script devuelve ahora cada capa a sus pesos del fichero mapeado en vez de copiarla a bf16, y así
+el 12B cabe en 22 GB de RAM.
+
+| variante | receta (con `--compacto --importance`) | tamaño | técnico | narrativa | ficha | código | total |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Unsloth Q4_K_M | (llama.cpp) | 7,12 GB | 66,2 % | 69,4 % | 75,8 % | 77,6 % | 73,1 % |
+| todo HQ44 | `--attention hq44 --embedding hq44` | 7,08 GB | 67,9 % | 62,6 % | 75,7 % | 80,7 % | 72,4 % |
+| **todo HQ44, v en HQ52** | además `--attention-v hq52` | **7,12 GB** | **70,5 %** | **71,5 %** | **76,3 %** | **79,6 %** | **75,1 %** |
+
+- Todo en HQ44 calibrado empata con el GGUF (p = 0,39).
+- Con `attn.v` en HQ52 (0,04 GB más) **le gana con el mismo tamaño**: p = 0,0079, y en los cuatro
+  textos. Con la referencia segura (p > 0,5), 86,5 % frente a 85,2 %. El fichero ocupa 1,7 MB menos
+  que el GGUF.
+- `v` es la matriz que más rinde por bit, como ya sabía el Q4_K_M, que se la sube a Q6_K.
+- En Héctor (4070 Ti) carga en 18 s con `--ctx auto` (96k de contexto) y va a 43-47 tok/s. El
+  embedding en HQ44 lo lee el motor desde el 26B. `--attention fp16` existe para estas
+pruebas: sirve para ver cuánto pierde la atención cuantizada, no para distribuirse.
 
 La referencia corre en 22 GB de RAM: los pesos de las capas se quedan en el safetensors mapeado y
 cada capa pasa a fp32 solo mientras calcula (unos 2 minutos por 1.024 posiciones en 16 hilos).

@@ -10,7 +10,7 @@ columna, en orden. Es lo que mide la imatrix de llama.cpp: las columnas que más
 salida son las que la cuantización tiene que respetar más.
 
 Los pesos de las capas se guardan en bf16 (como vienen) y cada capa pasa a fp32 solo mientras
-calcula, así que un 9B cabe en unos 25 GB de RAM. Los textos de calibración no deben salir
+calcula, y vuelve después a los pesos del fichero mapeado: el Gemma 4 12B cabe en 22 GB de RAM. Los textos de calibración no deben salir
 del corpus con que se va a evaluar el resultado.
 """
 import argparse
@@ -51,9 +51,19 @@ def main():
     for p in modelo.parameters():
         if id(p) not in dentro:
             p.data = p.data.float()
+    # Cada capa pasa a fp32 mientras calcula y luego vuelve a sus pesos bf16 de siempre, los del
+    # fichero mapeado: convertirla de vuelta haría una copia por capa (el 12B no cabría en 30 GB).
+    guardados = {}
+    def a_fp32(m, e):
+        guardados[id(m)] = [(p, p.data) for p in m.parameters()]
+        for p, d in guardados[id(m)]:
+            p.data = d.float()
+    def de_vuelta(m, e, s):
+        for p, d in guardados.pop(id(m)):
+            p.data = d
     for capa in capas:
-        capa.register_forward_pre_hook(lambda m, e: m.float() and None)
-        capa.register_forward_hook(lambda m, e, s: m.to(torch.bfloat16) and None)
+        capa.register_forward_pre_hook(a_fp32)
+        capa.register_forward_hook(de_vuelta)
 
     # Una suma de x² y una cuenta de filas por cada lineal de las capas y por la cabeza.
     sumas, filas, peso_de = {}, {}, {}
@@ -90,6 +100,10 @@ def main():
         ids += tokenizer.encode(fichero.read_text(), add_special_tokens=False)
     ids = ids[:args.tokens]
     documentos = [ids[i:i + args.doc] for i in range(0, len(ids), args.doc)]
+    # Si el modelo tiene <bos> (Gemma), cada documento empieza por él, como en el uso real: sin él
+    # las activaciones de las primeras posiciones no son las de verdad. Qwen no tiene.
+    if tokenizer.bos_token_id is not None:
+        documentos = [[tokenizer.bos_token_id] + d for d in documentos]
     for i, doc in enumerate(documentos):
         modelo(torch.tensor([doc]), use_cache=False)
         print('documento %d/%d (%d tokens)' % (i + 1, len(documentos), len(doc)), flush=True)

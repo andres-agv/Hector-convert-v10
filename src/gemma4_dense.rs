@@ -31,14 +31,14 @@ pub enum Ple { FromProfile, Hq52, Hq8 }
 
 /// Escalón de las piezas que el perfil deja en HQ8 y se pueden bajar. El motor lee HQ52 tanto
 /// en matmul como en embedding (`register_kernels.cpp`), y el Q4_K_M de Unsloth las lleva aún más
-/// abajo, así que merece medirse (docs/HQS_FORMATOS.md). HQ44 solo vale para la atención: el
-/// 26B ya la lleva así; en el embedding no se ha probado.
+/// abajo, así que merece medirse (docs/HQS_FORMATOS.md). HQ44 vale en la atención y en el
+/// embedding, como en el 26B. FP16 sirve para medir cuánto pierde la cuantizada.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level { Hq8, Hq52, Hq44 }
+pub enum Level { Hq8, Hq52, Hq44, Fp16 }
 
 impl Level {
     fn dtype(self) -> &'static str {
-        match self { Level::Hq8 => "hq8", Level::Hq52 => "hq52", Level::Hq44 => crate::hqs::v4::DTYPE }
+        match self { Level::Hq8 => "hq8", Level::Hq52 => "hq52", Level::Hq44 => crate::hqs::v4::DTYPE, Level::Fp16 => "fp16" }
     }
 }
 
@@ -186,7 +186,6 @@ impl Write for Hashing<'_> {
 
 pub fn convert(o: &Options) -> Result<[u8; 16]> {
     ensure!(!o.out.exists(), "{} ya existe", o.out.display());
-    ensure!(o.embedding != Level::Hq44, "el embedding en HQ44 no se ha probado en el motor: hq8 o hq52");
     let root: serde_json::Value = serde_json::from_slice(&std::fs::read(o.model.join("config.json"))?)?;
     // «unified» es el 12B: el mismo decoder (sin PLE y con K = V en las capas globales) y un
     // embebedor de imagen sin torre en vez de la torre del E2B y el E4B.

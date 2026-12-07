@@ -42,9 +42,9 @@ enum Command {
         #[arg(long)] compacto: bool,
         /// Denso: formato de la tabla PLE aparte del perfil: hq44, hq52 o hq8.
         #[arg(long)] ple: Option<String>,
-        /// Denso: escalón del embedding, hq8 (por defecto) o hq52.
+        /// Denso: escalón del embedding, hq8 (por defecto), hq52 o hq44.
         #[arg(long)] embedding: Option<String>,
-        /// Denso: escalón de la atención, hq8 (por defecto), hq52 o hq44.
+        /// Denso: escalón de la atención, hq8 (por defecto), hq52, hq44 o fp16 (para medir).
         #[arg(long)] attention: Option<String>,
         /// Denso: escalón solo de attn.v_proj (hq8, hq52 o hq44); pisa a --attention para esa matriz.
         #[arg(long)] attention_v: Option<String>,
@@ -231,9 +231,10 @@ fn main() -> Result<()> {
                     Some("hq52") => Ok(helios_convert_v10::gemma4_dense::Level::Hq52),
                     Some(otro) => Err(anyhow::anyhow!("{otro}: solo hq8 o hq52")),
                 };
-                // La atención admite además HQ44, como en el 26B.
+                // La atención y el embedding admiten además HQ44, como en el 26B, y FP16 para medir.
                 let attention_level = |v: &Option<String>| match canon(v).as_deref() {
                     Some("hq44") => Ok(helios_convert_v10::gemma4_dense::Level::Hq44),
+                    Some("fp16") => Ok(helios_convert_v10::gemma4_dense::Level::Fp16),
                     _ => level(v),
                 };
                 let mlp_level = |v: &Option<String>| match canon(v).as_deref() {
@@ -248,7 +249,7 @@ fn main() -> Result<()> {
                     mlp: chosen_mlp,
                     mlp_down: if mlp_down.is_some() { mlp_level(&mlp_down)? } else { chosen_mlp },
                     model: &model, out: &out, vision, commit: &commit, ple: ple_table,
-                    embedding: level(&embedding)?, attention: attention_level(&attention)?,
+                    embedding: attention_level(&embedding)?, attention: attention_level(&attention)?,
                     attention_v: if attention_v.is_some() { Some(attention_level(&attention_v)?) } else { None },
                     importance: importance.as_deref(),
                     profile: if compacto { helios_convert_v10::gemma4_dense::Profile::Compacto } else { helios_convert_v10::gemma4_dense::Profile::Q8 } })?;
