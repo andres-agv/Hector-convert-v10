@@ -3,7 +3,7 @@ use helios_convert_v10::file::{open, open_for_repair, verify_tensors, Builder, S
 use helios_convert_v10::format::{Header, State, HEADER_SIZE};
 use helios_convert_v10::metadata::{kind, step, Component, Metadata, MemoryFormula, Property, Step, Tensor, Value};
 use std::fs::OpenOptions;
-use std::os::unix::fs::FileExt;
+use helios_convert_v10::pio::FileExt;
 use std::path::PathBuf;
 
 fn temp(name: &str) -> PathBuf {
@@ -117,6 +117,7 @@ fn in_progress_rejects_even_with_an_older_complete_header() {
     let mut repair = Session::begin_repair(&path).unwrap();
     assert_eq!(repair.current().header.sequence, 2);
     repair.commit(md.clone(), State::Complete).unwrap();
+    drop(repair);                                   // en Windows el cerrojo impide leer con otro handle
     assert_eq!(open(&path).unwrap().header.sequence, 3);
 }
 
@@ -131,7 +132,15 @@ fn stale_or_concurrent_commits_are_rejected() {
     // Alguien que se salta el cerrojo deja una cabecera más nueva: la sesión lo detecta.
     let current = writer.current().header.clone();
     let newer = Header { sequence: current.sequence + 5, ..current };
+    #[cfg(not(windows))]
     OpenOptions::new().write(true).open(&path).unwrap().write_all_at(&newer.to_bytes(), HEADER_SIZE as u64).unwrap();
+    // En Windows el cerrojo es obligatorio: otro handle no puede saltárselo. Se simula con el
+    // handle de la propia sesión, que es lo que comprueba `commit` al releer el disco.
+    #[cfg(windows)]
+    {
+        assert!(OpenOptions::new().write(true).open(&path).unwrap().write_all_at(&newer.to_bytes(), HEADER_SIZE as u64).is_err());
+        writer.file().write_all_at(&newer.to_bytes(), HEADER_SIZE as u64).unwrap();
+    }
     let error = writer.commit(md.clone(), State::Complete).err().unwrap().to_string();
     assert!(error.contains("ya no es la de esta sesión"), "{error}");
     drop(writer);

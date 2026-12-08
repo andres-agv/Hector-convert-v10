@@ -4,7 +4,7 @@ use crate::metadata::Metadata;
 use anyhow::{ensure, Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use crate::pio::FileExt;
 use std::path::Path;
 
 /// Un HNFv10 abierto: la cabecera que manda, su ranura (0 = A, 1 = B) y sus metadatos.

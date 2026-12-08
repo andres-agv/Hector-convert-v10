@@ -320,7 +320,7 @@ fn main() -> Result<()> {
             println!("sellado: {changed} tensores cambiaron");
         }
         Command::Compare { a, b } => {
-            use std::os::unix::fs::FileExt;
+            use helios_convert_v10::pio::FileExt;
             let (oa, ob) = (open(&a)?, open(&b)?);
             // Los hashes guardados solo valen si los bytes los cumplen.
             for (path, opened) in [(&a, &oa), (&b, &ob)] {

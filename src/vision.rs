@@ -15,7 +15,7 @@ use crate::metadata::{kind, step, Component, MemoryFormula, Metadata, Property, 
 use crate::SafetensorReader;
 use anyhow::{ensure, Context, Result};
 use half::{bf16, f16};
-use std::os::unix::fs::FileExt;
+use crate::pio::FileExt;
 use std::path::Path;
 
 /// Cada tensor de la torre empieza alineado a 256 bytes dentro del componente.

@@ -5,6 +5,7 @@
 pub mod format;
 pub mod metadata;
 pub mod file;
+pub mod pio;
 pub mod edit;
 pub mod migrate;
 pub mod convert;

@@ -8,7 +8,7 @@ use crate::file::{open, Session};
 use crate::format::{xxh3_128, State};
 use crate::metadata::{step, Metadata, Property, Step, Value};
 use anyhow::{bail, ensure, Context, Result};
-use std::os::unix::fs::FileExt;
+use crate::pio::FileExt;
 use std::path::Path;
 
 fn tensor_hash(session: &Session, offset: u64, size: u64) -> Result<[u8; 16]> {
