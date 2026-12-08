@@ -57,6 +57,8 @@ enum Command {
         #[arg(long)] like: Option<PathBuf>,
         /// Atención, MLP compartida y embedding en HQ8 (perfil compacto); si no, HQ44.
         #[arg(long)] dense_hq8: bool,
+        /// MoE: capas con el `down` de los expertos en HQ52, como `0,1,2,26-29` (el resto, HQ44).
+        #[arg(long)] experts_down_hq52: Option<String>,
         /// Importancia HQ44: por experto en el MoE (layerN.gate_up.f32 y layerN.down.f32), y por
         /// columna de cada mlp.down en el denso (text.layerN.mlp.down.weight.f32).
         #[arg(long)] importance: Option<PathBuf>,
@@ -98,6 +100,19 @@ fn rayon_threads(n: usize) -> Result<()> {
     Ok(())
 }
 
+/// `0,1,2,26-29` → [0, 1, 2, 26, 27, 28, 29].
+fn parse_layers(spec: &str) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => { let (a, b): (usize, usize) = (a.parse()?, b.parse()?); anyhow::ensure!(a <= b, "rango {part} al revés"); out.extend(a..=b); }
+            None => out.push(part.parse()?),
+        }
+    }
+    out.sort_unstable(); out.dedup();
+    Ok(out)
+}
+
 fn hex(h: &[u8; 16]) -> String { h.iter().map(|b| format!("{b:02x}")).collect() }
 
 fn main() -> Result<()> {
@@ -134,11 +149,11 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, importance, escalones, commit, threads } => {
+        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, commit, threads } => {
             rayon_threads(threads)?;
             if helios_convert_v10::qimage21::is_qimage21(&model) {
                 // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
                     "Qwen-Image-2.1 elige formato con --escalones (text, dit, io o todo) y lleva la visión siempre");
                 let levels = match &escalones {
@@ -152,7 +167,7 @@ fn main() -> Result<()> {
             }
             if helios_convert_v10::flux2::is_flux2(&model) {
                 // FLUX.2 [klein], en formato diffusers: sus escalones van por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
                     "FLUX.2 elige formato con --escalones (text, dit, io o todo): las demás opciones no aplican");
                 let levels = match &escalones {
@@ -167,7 +182,7 @@ fn main() -> Result<()> {
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.
-                anyhow::ensure!(!compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
+                anyhow::ensure!(!compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                     "Qwen3.5 elige formato con --escalones: las opciones de Gemma no aplican");
                 let levels = match &escalones {
@@ -182,6 +197,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(escalones.is_none(), "--escalones es de la familia Qwen3.5");
             if config["text_config"]["enable_moe_block"] != true {
                 anyhow::ensure!(!dense_hq8, "--dense-hq8 es del MoE; el denso ya va en HQ8");
+                anyhow::ensure!(experts_down_hq52.is_none(), "--experts-down-hq52 es del MoE");
                 // La receta de otro fichero, si se pide. Los flags explicitos pisan lo que diga.
                 let (mut compacto, mut ple, mut embedding, mut attention, mut importance) =
                     (compacto, ple, embedding, attention, importance);
@@ -260,8 +276,9 @@ fn main() -> Result<()> {
                 && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                 "en el MoE la visión se añade con add-vision y el perfil va con --dense-hq8");
             let dense = if dense_hq8 { helios_convert_v10::moe_experimental::DenseFormat::Hq8 } else { helios_convert_v10::moe_experimental::DenseFormat::Hq44 };
+            let down_hq52 = parse_layers(experts_down_hq52.as_deref().unwrap_or(""))?;
             let identity = helios_convert_v10::convert::convert(&helios_convert_v10::convert::Options {
-                model: &model, out: &out, dense, importance: importance.as_deref(), commit: &commit, batch_rows: 128 })?;
+                model: &model, out: &out, dense, importance: importance.as_deref(), commit: &commit, batch_rows: 128, down_hq52 })?;
             println!("listo: {}, identidad {}", out.display(), hex(&identity));
         }
         Command::BeginEdit { from, to, tool, touch } => {

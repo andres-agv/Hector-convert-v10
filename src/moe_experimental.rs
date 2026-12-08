@@ -22,7 +22,9 @@ pub struct PlannedTensor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseFormat { Hq44, Fp16, Hq8 }
 
-pub struct Plan { pub tensors: Vec<PlannedTensor>, pub text: Value, pub inventory: Value, pub dense: DenseFormat }
+pub struct Plan { pub tensors: Vec<PlannedTensor>, pub text: Value, pub inventory: Value, pub dense: DenseFormat,
+    /// Capas con el `down` de los expertos en HQ52 (el resto, en HQ44).
+    pub down_hq52: Vec<bool> }
 impl Plan {
     pub fn report(&self) -> Value {
         json!({"kind":"experimental_gemma4_moe_text_plan","production":false,
@@ -36,7 +38,9 @@ impl Plan {
     pub fn binary_hints(&self) -> Result<Vec<u8>> {
         let count = self.text["num_hidden_layers"].as_u64().context("missing layer count")? as usize;
         let shared = match self.dense {DenseFormat::Fp16=>Storage::Fp16, DenseFormat::Hq8=>Storage::Hq8, DenseFormat::Hq44=>Storage::Hq44};
-        build_experimental_hints(&self.text, &vec![[Storage::Hq44,Storage::Hq44,shared]; count])
+        let storage: Vec<[Storage; 3]> = (0..count).map(|l| [Storage::Hq44,
+            if self.down_hq52.get(l).copied().unwrap_or(false) {Storage::Hq52} else {Storage::Hq44}, shared]).collect();
+        build_experimental_hints(&self.text, &storage)
     }
 }
 
@@ -49,6 +53,12 @@ fn dense(name: &str) -> bool {
 }
 
 pub fn make_plan_with(model: &Path, dense_format: DenseFormat) -> Result<Plan> {
+    make_plan_full(model, dense_format, &[])
+}
+
+/// Como `make_plan_with`, con el `down` de los expertos de `down_hq52` (índices de capa) en HQ52:
+/// el reparto del Q4_K_M de llama.cpp, que sube esas matrices en unas capas.
+pub fn make_plan_full(model: &Path, dense_format: DenseFormat, down_hq52: &[usize]) -> Result<Plan> {
     let audit = inventory(model)?;
     ensure!(audit["pending_shards"].as_array().context("invalid inventory")?.is_empty(), "source download is incomplete");
     let config: Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
@@ -87,7 +97,8 @@ pub fn make_plan_with(model: &Path, dense_format: DenseFormat) -> Result<Plan> {
             ensure!(physical.len()==2 || (physical.len()==3 && name.contains(".moe.experts.")), "unexpected matrix rank");
             let last = physical.last_mut().unwrap();
             *last = last.checked_add(255).context("padding overflow")?/256*256;
-            "hq44"
+            let layer = name.strip_prefix("layer").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok());
+            if name.ends_with(".moe.experts.down.weight") && layer.is_some_and(|l| down_hq52.contains(&l)) {"hq52"} else {"hq44"}
         };
         let count = physical.iter().try_fold(1u64,|a,b| a.checked_mul(*b as u64)).context("numel overflow")?;
         let bytes = match dtype {
@@ -127,9 +138,11 @@ pub fn make_plan_with(model: &Path, dense_format: DenseFormat) -> Result<Plan> {
         need(&format!("{prefix}mlp.down.weight"),&[spec.hidden,shared])?;
     }
     ensure!(tensors.len() == audit["language_tensors_mapped"].as_u64().unwrap() as usize, "inventory/mapping mismatch");
+    ensure!(down_hq52.iter().all(|&l| l < spec.layers), "--experts-down-hq52 names a layer the model does not have");
     text["vocab_size"] = json!(embedding[0]);
     text["dtype"] = json!("fp16"); // compute precision, not packed weight storage
-    let plan = Plan {tensors,text,inventory:audit,dense:dense_format};
+    let down = (0..spec.layers).map(|l| down_hq52.contains(&l)).collect();
+    let plan = Plan {tensors,text,inventory:audit,dense:dense_format,down_hq52:down};
     plan.binary_hints()?;
     Ok(plan)
 }
@@ -150,8 +163,8 @@ pub fn emit_tensor(writer: &mut dyn Write, tensor: &PlannedTensor, raw: &[u8], b
 pub fn emit_tensor_with_importance(writer: &mut dyn Write, tensor: &PlannedTensor, raw: &[u8], batch_rows: usize,
                                    importance: Option<&[f32]>) -> Result<()> {
     ensure!(batch_rows > 0 && batch_rows <= 4096, "invalid row batch");
-    ensure!(importance.is_none() || (tensor.dtype=="hq44" && tensor.physical_shape.len()==3),
-        "importance only applies to rank-three HQ44 experts");
+    ensure!(importance.is_none() || ((tensor.dtype=="hq44" || tensor.dtype=="hq52") && tensor.physical_shape.len()==3),
+        "importance only applies to rank-three HQ44 or HQ52 experts");
     let count = tensor.logical_shape.iter().product::<usize>();
     let source_width = if tensor.source_dtype=="F32" {4} else {2};
     ensure!(raw.len()==count*source_width,"source byte count mismatch");
@@ -203,6 +216,13 @@ pub fn emit_tensor_with_importance(writer: &mut dyn Write, tensor: &PlannedTenso
             let bytes=crate::hqs::quantize_hq8(&values);
             ensure!(crate::hqs::dequantize_hq8(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ8 nonfinite result");
             bytes
+        } else if tensor.dtype=="hq52" && importance.is_some() {
+            // Expertos en HQ52: la importancia de este experto, como en HQ44.
+            let expert=first/expert_rows;
+            let imp=&importance.unwrap()[expert*physical..(expert+1)*physical];
+            let bytes=crate::hqs::quantize_hq52_weighted(&values,physical,imp)?;
+            ensure!(crate::hqs::dequantize_hq52(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ52 nonfinite result");
+            bytes
         } else if tensor.dtype=="hq52" {
             let bytes=crate::hqs::quantize_hq52(&values);
             ensure!(crate::hqs::dequantize_hq52(&bytes,values.len()).iter().all(|v|v.is_finite()),"HQ52 nonfinite result");
@@ -220,6 +240,27 @@ pub fn emit_tensor_with_importance(writer: &mut dyn Write, tensor: &PlannedTenso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hq52_experts_take_the_importance_of_their_own_expert() {
+        let (experts, rows, cols) = (2usize, 3usize, 256usize);
+        let values: Vec<f32> = (0..experts*rows*cols).map(|i| ((i as f32*0.21).cos()*0.03) + if i%37==0 {0.12} else {0.0}).collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| bf16::from_f32(*v).to_le_bytes()).collect();
+        let exact: Vec<f32> = values.iter().map(|v| bf16::from_f32(*v).to_f32()).collect();
+        let tensor = PlannedTensor {source:"s".into(),canonical:"text.layer3.moe.experts.down.weight".into(),source_dtype:"BF16".into(),
+            logical_shape:vec![experts,rows,cols],physical_shape:vec![experts,rows,cols],dtype:"hq52".into(),bytes:0};
+        let mut importance = vec![1.0f32; experts*cols];
+        for c in 0..cols { importance[cols+c] = 1.0 + (c % 5) as f32 * 4.0; }
+        let mut out = Vec::new();
+        emit_tensor_with_importance(&mut out, &tensor, &raw, 2, Some(&importance)).unwrap();
+        let half = rows*cols;
+        let first = crate::hqs::quantize_hq52_weighted(&exact[..half], cols, &importance[..cols]).unwrap();
+        let second = crate::hqs::quantize_hq52_weighted(&exact[half..], cols, &importance[cols..]).unwrap();
+        assert_eq!(out, [first, second].concat());
+        // GM4X: HQ52 es storage 5, layout 3 y 184 bytes por cada 256 columnas.
+        let layout = MatrixLayout::new(2, Storage::Hq52, 2816, 704, 128).unwrap();
+        assert_eq!((Storage::Hq52.code(), Storage::Hq52.layout(), layout.row_bytes()), (5, 3, 3 * 184));
+    }
 
     #[test]
     fn importance_is_per_expert_and_batches_never_cross_experts() {

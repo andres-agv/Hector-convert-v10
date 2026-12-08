@@ -87,7 +87,8 @@ target/release/hnf10 convert --model Qwen-Image-2.1-Turbo/ --out hex-image-2.1-t
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
-`--attention`, `--attention-v`, `--mlp`, `--importance`, `--like` para repetir la receta de otro HNF); ver
+`--attention`, `--attention-v`, `--mlp`, `--importance`, `--experts-down-hq52` (el `down` de los
+expertos del 26B en HQ52 en las capas que se digan), `--like` para repetir la receta de otro HNF); ver
 `hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `compare` y,
 para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
 

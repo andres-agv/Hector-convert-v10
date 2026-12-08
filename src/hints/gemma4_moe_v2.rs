@@ -16,14 +16,15 @@ pub const DESCRIPTOR_MASK_OFFSET: usize = 52;
 pub const DESCRIPTOR_MASK_ALL: u32 = (1 << (1 - 1)) | (1 << (2 - 1)) | (1 << (3 - 1));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Storage { Fp16, Bf16, Fp32, Hq44, Hq8 }
+pub enum Storage { Fp16, Bf16, Fp32, Hq44, Hq8, Hq52 }
 impl Storage {
-    pub fn code(self) -> u32 { match self {Self::Fp16=>0,Self::Bf16=>1,Self::Fp32=>2,Self::Hq44=>3,Self::Hq8=>4} }
-    /// Descriptor layout field: 0 floating point, 1 HQ44, 2 HQ8.
-    pub fn layout(self) -> u32 { match self {Self::Hq44=>1,Self::Hq8=>2,_=>0} }
+    pub fn code(self) -> u32 { match self {Self::Fp16=>0,Self::Bf16=>1,Self::Fp32=>2,Self::Hq44=>3,Self::Hq8=>4,Self::Hq52=>5} }
+    /// Descriptor layout field: 0 floating point, 1 HQ44, 2 HQ8, 3 HQ52.
+    pub fn layout(self) -> u32 { match self {Self::Hq44=>1,Self::Hq8=>2,Self::Hq52=>3,_=>0} }
     fn row_bytes(self, cols: u32) -> u64 {
         match self {Self::Fp16|Self::Bf16=>cols as u64*2,Self::Fp32=>cols as u64*4,Self::Hq44=>cols as u64/256*152,
-            Self::Hq8=>cols as u64/256*crate::hqs::HQ8_BLOCK_SIZE as u64}
+            Self::Hq8=>cols as u64/256*crate::hqs::HQ8_BLOCK_SIZE as u64,
+            Self::Hq52=>cols as u64/256*crate::hqs::HQ52_BLOCK_SIZE as u64}
     }
 }
 fn u32_at(b: &mut [u8], o: usize, v: u32) {b[o..o+4].copy_from_slice(&v.to_le_bytes());}
@@ -53,7 +54,8 @@ impl MatrixLayout {
         ensure!(rows > 0 && logical_cols > 0 && experts > 0, "empty matrix layout");
         ensure!(role != 1 || rows % 2 == 0, "gate_up requires equal gate/up halves");
         ensure!(role != 3 || experts == 1, "shared down must have one matrix");
-        // Los kernels MoE del motor solo leen expertos FP16 o HQ44.
+        // Los kernels MoE del motor leen expertos FP16, HQ44 o HQ52 (este desde el commit
+        // 2bdffba de Hector-engine-v1.1), cada matriz por su lado y en cada capa.
         ensure!(storage != Storage::Hq8 || role == 3, "HQ8 is only for the shared down");
         let physical_cols = logical_cols.checked_add(255).context("padding overflow")? / 256 * 256;
         let row_bytes = storage.row_bytes(physical_cols);

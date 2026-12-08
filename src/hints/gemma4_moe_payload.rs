@@ -48,7 +48,7 @@ pub fn encode_rows(layout: &MatrixLayout, rows: &[f32]) -> Result<Vec<u8>> {
 /// As `encode_rows`, with one HQ44 importance per physical column (empty: unit).
 /// Every row of the batch must belong to the same expert.
 pub fn encode_rows_with_importance(layout: &MatrixLayout, rows: &[f32], importance: &[f32]) -> Result<Vec<u8>> {
-    ensure!(importance.is_empty() || layout.storage() == Storage::Hq44, "importance only applies to HQ44");
+    ensure!(importance.is_empty() || matches!(layout.storage(), Storage::Hq44 | Storage::Hq52), "importance only applies to HQ44 and HQ52");
     let physical = layout.physical_cols() as usize;
     let logical = layout.logical_cols() as usize;
     ensure!(!rows.is_empty() && rows.len() % physical == 0, "incomplete physical rows");
@@ -79,6 +79,10 @@ pub fn encode_rows_with_importance(layout: &MatrixLayout, rows: &[f32], importan
         }
         Storage::Hq8 => {
             bytes = crate::hqs::quantize_hq8(rows);
+        }
+        Storage::Hq52 => {
+            bytes = if importance.is_empty() { crate::hqs::quantize_hq52(rows) }
+                    else { crate::hqs::quantize_hq52_weighted(rows, physical, importance)? };
         }
         Storage::Hq44 => {
             bytes = crate::hqs::v4::quantize(rows, physical, importance)?;

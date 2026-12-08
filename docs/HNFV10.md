@@ -734,3 +734,31 @@ pruebas: sirve para ver cuánto pierde la atención cuantizada, no para distribu
 
 La referencia corre en 22 GB de RAM: los pesos de las capas se quedan en el safetensors mapeado y
 cada capa pasa a fp32 solo mientras calcula (unos 2 minutos por 1.024 posiciones en 16 hilos).
+
+## 21. Gemma 4 26B: expertos `down` en HQ52 por capa (2026-12-08)
+
+El motor lee desde `2bdffba` (rama `gemma-expertos-hq52` de Hector-engine-v1.1) los expertos en
+HQ52, cada matriz (`gate_up` o `down`) y cada capa por su lado: GM4X storage 5, layout 3, 184 bytes
+por 256 columnas. `--experts-down-hq52 <capas>` (como `0,1,2,26-29`) pone en HQ52 el `down` de los
+expertos de esas capas, con la misma importancia por experto que el HQ44; el resto sigue igual
+(`--dense-hq8`, expertos HQ44). Cada capa así suma 35 MB.
+
+Medido como el 12B (§20), contra transformers en 3.549 posiciones de los cuatro textos, con el
+GGUF de Unsloth en llama.cpp `5c28615` (con `GGML_CUDA_FORCE_CUBLAS`: su MMQ de MoE falla con CUDA
+13.1) y el motor por `helios_runtime`:
+
+| variante | texto | técnico | narrativa | ficha | código | total |
+|---|---:|---:|---:|---:|---:|---:|
+| Unsloth `UD-Q4_K_M` | 16,95 GB | 70,5 % | 73,9 % | 81,8 % | 85,1 % | 78,9 % |
+| `--dense-hq8` + importancia de expertos | 16,55 GB | 71,4 % | 73,2 % | 79,0 % | 85,0 % | 78,0 % |
+| la misma + GPTQ (`hnf_refine`) | 16,55 GB | 72,1 % | 72,9 % | 83,7 % | 86,2 % | 79,7 % |
+| **`down` HQ52 en 0, 1, 2, 5, 11, 17, 23 y 26-29** | **16,93 GB** | **72,3 %** | **74,5 %** | **82,5 %** | **87,4 %** | **80,2 %** |
+
+- Con el `down` en HQ52 en 11 capas (elegidas como el Q4_K_M de llama.cpp: las primeras, las
+  últimas y una de cada pocas en medio) gana al GGUF con el mismo tamaño en los cuatro textos
+  (p = 0,056 en el total) y a la versión base con claridad (p = 8,2e-05).
+- El GPTQ también suma frente a la base (p = 0,004), pero `hnf_refine` solo admite expertos HQ44:
+  juntar los dos pide que el refinado se salte las matrices en HQ52.
+- Con la visión (`add-vision`, 1,15 GB en FP16) el fichero ocupa 18,08 GB. Publicado en
+  [hex-community/gemma4-26b-a4b-it-vision](https://huggingface.co/hex-community/gemma4-26b-a4b-it-vision)
+  (2026-12-08).

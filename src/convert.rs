@@ -9,7 +9,7 @@ use crate::format::{align_up, xxh3_128};
 use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
 use crate::migrate::text_param;
 use anyhow::{ensure, Context, Result};
-use crate::moe_experimental::{emit_tensor_with_importance, make_plan_with, DenseFormat};
+use crate::moe_experimental::{emit_tensor_with_importance, make_plan_full, DenseFormat};
 use crate::SafetensorReader;
 use std::io::Write;
 use std::path::Path;
@@ -21,6 +21,8 @@ pub struct Options<'a> {
     pub importance: Option<&'a Path>,
     pub commit: &'a str,
     pub batch_rows: usize,
+    /// Capas con el `down` de los expertos en HQ52.
+    pub down_hq52: Vec<usize>,
 }
 
 const TENSOR_ALIGN: u64 = 4096;
@@ -39,7 +41,7 @@ fn layer_of(name: &str) -> i32 {
 
 pub fn convert(o: &Options) -> Result<[u8; 16]> {
     ensure!(!o.out.exists(), "{} ya existe", o.out.display());
-    let plan = make_plan_with(o.model, o.dense)?;
+    let plan = make_plan_full(o.model, o.dense, &o.down_hq52)?;
     let tokenizer = crate::htf::build_htf(o.model)?;
     ensure!(tokenizer.len() > 64, "falta el tokenizer");
     let config = plan.binary_hints()?;
@@ -131,6 +133,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
 
     let mut params = vec![
         Property { key: "dense".into(), value: Value::Str(format!("{:?}", o.dense)) },
+        Property { key: "experts_down_hq52".into(), value: Value::Str(o.down_hq52.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")) },
         Property { key: "base_id".into(), value: Value::Str(base_id) },
         Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
         Property { key: "calibration".into(), value: Value::Str(if o.importance.is_some() { "imatrix_expert_importance" } else { "none_unit_importance" }.into()) },
