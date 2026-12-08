@@ -57,10 +57,12 @@ enum Command {
         #[arg(long)] like: Option<PathBuf>,
         /// Atención, MLP compartida y embedding en HQ8 (perfil compacto); si no, HQ44.
         #[arg(long)] dense_hq8: bool,
-        /// MoE: capas con el `down` de los expertos en HQ52, como `0,1,2,26-29` (el resto, HQ44).
+        /// MoE (Gemma 4 y Qwen): capas con el `down` de los expertos en HQ52, como `0,1,2,26-29`
+        /// (el resto, HQ44). En Qwen pide `experts=hq44` en --escalones.
         #[arg(long)] experts_down_hq52: Option<String>,
         /// Importancia HQ44: por experto en el MoE (layerN.gate_up.f32 y layerN.down.f32), y por
-        /// columna de cada mlp.down en el denso (text.layerN.mlp.down.weight.f32).
+        /// columna de cada mlp.down en el denso (text.layerN.mlp.down.weight.f32). En Qwen, un
+        /// `<nombre del peso en el checkpoint>.f32` por matriz; en los expertos, [expertos, columnas].
         #[arg(long)] importance: Option<PathBuf>,
         /// Qwen3.5 y Qwen4: escalón por grupo de matrices, `grupo=escalón` separados por comas.
         /// Grupos emb, head, attn, lin, mlp, experts y todo; escalones fp16, hq8, hq52 y hq44.
@@ -205,15 +207,17 @@ fn main() -> Result<()> {
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.
-                anyhow::ensure!(!compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
+                anyhow::ensure!(!compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                     "Qwen3.5 elige formato con --escalones: las opciones de Gemma no aplican");
+                let down_hq52 = parse_layers(experts_down_hq52.as_deref().unwrap_or(""))?;
                 let levels = match &escalones {
                     Some(spec) => helios_convert_v10::qwen35::Levels::parse(spec)?,
                     None => helios_convert_v10::qwen35::Levels::fp16(),
                 };
                 let identity = helios_convert_v10::qwen35::convert(&helios_convert_v10::qwen35::Options {
-                    model: &model, out: &out, commit: &commit, levels, vision, importance: importance.as_deref() })?;
+                    model: &model, out: &out, commit: &commit, levels, vision, importance: importance.as_deref(),
+                    experts_down_hq52: &down_hq52 })?;
                 println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 return Ok(());
             }

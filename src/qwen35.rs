@@ -74,8 +74,11 @@ pub struct Options<'a> {
     /// `<dir>/<nombre del peso en el checkpoint>.f32` por matriz, un f32 por columna de
     /// entrada. Con ella, cada una de esas matrices tiene que traer la suya; sin ella, HQ44 va
     /// con importancia 1 y HQ52 con el paso del máximo de cada grupo, como siempre.
-    /// Los expertos empaquetados de un MoE y el embedding (una tabla) van siempre sin ella.
+    /// Los expertos empaquetados de un MoE la llevan por experto: `[expertos, columnas]` en el
+    /// mismo fichero. El embedding (una tabla) va siempre sin ella.
     pub importance: Option<&'a Path>,
+    /// Capas con el `down` de los expertos en HQ52 en vez de HQ44 (pide `experts=hq44`).
+    pub experts_down_hq52: &'a [usize],
 }
 
 /// La importancia de una matriz que va en HQ44 o HQ52, o vacía si no se calibra.
@@ -83,10 +86,12 @@ fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     let Some(dir) = dir else { return Ok(Vec::new()) };
     // El embedding es una tabla: se leen sus filas enteras, no se multiplica por una entrada.
     let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52";
-    if !calibrated || t.shape.len() != 2 || t.canonical.ends_with("token_embedding.weight") {
+    // Los expertos, [expertos, filas, columnas]: una importancia por experto, seguidas.
+    let experts = t.shape.len() == 3 && t.canonical.contains(".moe.experts.");
+    if !calibrated || !(t.shape.len() == 2 || experts) || t.canonical.ends_with("token_embedding.weight") {
         return Ok(Vec::new());
     }
-    let cols = t.shape[1];
+    let cols = if experts { t.shape[0] * t.shape[2] } else { t.shape[1] };
     let path = dir.join(format!("{}.f32", t.source));
     let bytes = std::fs::read(&path).with_context(|| format!("falta la importancia {}", path.display()))?;
     ensure!(bytes.len() == cols * 4, "{}: la importancia trae {} bytes y se esperan {}", t.source, bytes.len(), cols * 4);
@@ -447,8 +452,12 @@ pub(crate) fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp:
     if t.dtype != "fp16" {
         ensure!(t.change == Change::None, "{}: una norma no se cuantiza", t.canonical);
         let row = *t.shape.last().context("forma vacía")?;
-        let batch = row * ROWS_PER_BATCH;
+        // Con importancia por experto, cada tanda es un experto entero y lleva la suya.
+        let per_expert = t.shape.len() == 3 && imp.len() == t.shape[0] * row;
+        ensure!(imp.is_empty() || imp.len() == row || per_expert, "{}: importancia de {} valores", t.canonical, imp.len());
+        let batch = if per_expert { t.shape[1] * row } else { row * ROWS_PER_BATCH };
         for start in (0..elements).step_by(batch) {
+            let imp = if per_expert { let e = start / batch; &imp[e * row..(e + 1) * row] } else { imp };
             // Pasar a f32 en paralelo: hecho en serie era lo que frenaba la conversión del
             // 35B, con los cuantizadores (que ya van en paralelo) esperando.
             let values: Vec<f32> = (start..elements.min(start + batch)).into_par_iter().map(|i| source_f32(raw, dtype, i)).collect();
@@ -562,7 +571,11 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             vec![info.shape[0], info.shape[2]]
         } else { info.shape.clone() };
         let elements: u64 = shape.iter().map(|&d| d as u64).product();
-        let dtype = o.levels.of(&m.canonical, &shape)?;
+        let mut dtype = o.levels.of(&m.canonical, &shape)?;
+        if m.canonical.ends_with("moe.experts.down.weight") && o.experts_down_hq52.contains(&(m.layer as usize)) {
+            ensure!(dtype == crate::hqs::v4::DTYPE, "--experts-down-hq52 pide los expertos en HQ44 (experts=hq44)");
+            dtype = "hq52";
+        }
         plan.push(Planned { canonical: format!("text.{}", m.canonical), source: name.to_string(), layer: m.layer,
             shape, change: if m.plus_one { Change::PlusOne } else { Change::None }, dtype, bytes: stored_bytes(dtype, elements),
             parts: vec![] });
@@ -591,6 +604,9 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     plan.sort_by(|a, b| (a.layer, &a.canonical).cmp(&(b.layer, &b.canonical)));
     let expected = if qwen4 { expected_tensors_qwen4(&letters, tied, ple.len()) } else { expected_tensors(&letters, moe, tied) };
     ensure!(plan.len() == expected, "{} tensores de texto y se esperaban {expected}", plan.len());
+    ensure!(o.experts_down_hq52.is_empty() || moe, "--experts-down-hq52 es de los modelos MoE");
+    ensure!(o.experts_down_hq52.iter().all(|&l| l < letters.len()),
+        "--experts-down-hq52 nombra una capa que el modelo no tiene (tiene {})", letters.len());
     for (i, letter) in letters.chars().enumerate() {
         let has = |suffix: &str| plan.iter().any(|t| t.canonical == format!("text.layer{i}.{suffix}"));
         let ok = if letter == 'l' { has("lin.qkv.weight") && !has("attn.q_proj.weight") } else { has("attn.q_proj.weight") && !has("lin.qkv.weight") };
@@ -828,6 +844,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
             Property { key: "calibration".into(), value: Value::Str(match o.importance {
                 Some(d) => d.display().to_string(), None => "none".into() }) },
+            Property { key: "experts_down_hq52".into(), value: Value::Str(
+                o.experts_down_hq52.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")) },
         ] });
     builder.finish(md)?;
 
@@ -1000,5 +1018,34 @@ mod tests {
         let raw: Vec<u8> = [0.1f32].iter().flat_map(|v| v.to_le_bytes()).collect();
         let fine = Planned { shape: vec![1], bytes: 2, ..plain };
         assert_eq!(emit(&mut Vec::new(), &fine, &raw, "F32", &[]).unwrap(), 1);
+    }
+
+    #[test]
+    fn experts_take_the_importance_of_their_own_expert() {
+        let (experts, rows, cols) = (3usize, 4usize, 256usize);
+        let values: Vec<f32> = (0..experts * rows * cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0).collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // Cada experto con una importancia distinta: si se mezclaran, cambiarían los códigos.
+        let imp: Vec<f32> = (0..experts * cols).map(|i| 1.0 + ((i / cols + 1) * (i % 7)) as f32).collect();
+        let one = rows * cols;
+        for dtype in ["hq44", "hq52"] {
+            let t = Planned { canonical: "text.layer0.moe.experts.down.weight".into(), source: String::new(), layer: 0,
+                shape: vec![experts, rows, cols], dtype, change: Change::None, bytes: stored_bytes(dtype, (experts * one) as u64),
+                parts: vec![] };
+            let mut out = Vec::new();
+            emit(&mut out, &t, &raw, "F32", &imp).unwrap();
+            let mut expected = Vec::new();
+            for e in 0..experts {
+                let (v, i) = (&values[e * one..(e + 1) * one], &imp[e * cols..(e + 1) * cols]);
+                expected.extend(if dtype == "hq44" { crate::hqs::v4::quantize(v, cols, i).unwrap() }
+                    else { crate::hqs::quantize_hq52_weighted(v, cols, i).unwrap() });
+            }
+            assert_eq!(out.len() as u64, t.bytes, "{dtype}");
+            assert!(out == expected, "{dtype}: cada experto con su importancia");
+            // Y no es lo mismo que la importancia del primer experto para todos.
+            let mut first = Vec::new();
+            emit(&mut first, &t, &raw, "F32", &imp[..cols]).unwrap();
+            assert!(first != out, "{dtype}");
+        }
     }
 }
