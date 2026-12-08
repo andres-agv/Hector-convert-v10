@@ -15,6 +15,7 @@ pub mod gemma4_dense;
 pub mod qwen35;
 pub mod flux2;
 pub mod qimage21;
+pub mod qimage2512;
 
 // Traídos de helios_convert_v9.1 en 79835e4 (rama gemma4-26b-moe): codificadores HQS, mapeo
 // de modelos, safetensors, tokenizer HTF3, configuración binaria y plan de Gemma 4 MoE. Desde

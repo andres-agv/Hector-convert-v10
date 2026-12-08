@@ -68,6 +68,13 @@ enum Command {
         /// FP16. Ejemplo: `todo=hq8,experts=hq44,ple=iq4nl`. En FLUX.2 los grupos son text
         /// (codificador), dit (bloques del DiT), io (el resto del DiT) y todo.
         #[arg(long)] escalones: Option<String>,
+        /// Qwen-Image-2512: la LoRA Lightning que se fusiona; con ella la modulación va en tablas
+        /// para sus pasos fijos (docs/HNFV10.md §22).
+        #[arg(long)] lora: Option<PathBuf>,
+        /// Qwen-Image-2512: los pasos para los que está destilada la LoRA (8 o 4).
+        #[arg(long, default_value_t = 8)] pasos: usize,
+        /// Qwen-Image-2512, para pruebas: solo los primeros N bloques del DiT.
+        #[arg(long)] bloques: Option<usize>,
         #[arg(long, default_value = "")] commit: String,
         #[arg(long, default_value_t = 10)] threads: usize,
     },
@@ -149,8 +156,24 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, commit, threads } => {
+        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, lora, pasos, bloques, commit, threads } => {
             rayon_threads(threads)?;
+            if helios_convert_v10::qimage2512::is_qimage2512(&model) {
+                // Qwen-Image-2512 con su LoRA Lightning: escalones por --escalones (text, dit, io).
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
+                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                    "Qwen-Image-2512 elige formato con --escalones (text, dit, io o todo) y la LoRA con --lora");
+                let lora = anyhow::Context::context(lora.as_deref(), "Qwen-Image-2512 necesita --lora (la LoRA Lightning): la modulación se precalcula para sus pasos")?;
+                let levels = match &escalones {
+                    Some(spec) => helios_convert_v10::qimage2512::Levels::parse(spec)?,
+                    None => helios_convert_v10::qimage2512::Levels::fp16(),
+                };
+                let identity = helios_convert_v10::qimage2512::convert(&helios_convert_v10::qimage2512::Options {
+                    model: &model, out: &out, commit: &commit, levels, lora, steps: pasos, max_blocks: bloques })?;
+                println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                return Ok(());
+            }
+            anyhow::ensure!(lora.is_none() && bloques.is_none(), "--lora y --bloques son de Qwen-Image-2512");
             if helios_convert_v10::qimage21::is_qimage21(&model) {
                 // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()

@@ -16,6 +16,7 @@ lleva escrito.
 | Qwen4 MoE | `qwen4_moe` | hyper-connections, PLE de n-gramas y su tabla, indexador QSA |
 | FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |
 | Qwen-Image-2.1 («hex-image») | `QwenImage21Pipeline` (diffusers) | generación de imagen: codificador Qwen3-VL, DiT, VAE y torre de visión ([§19](docs/HNFV10.md)) |
+| Qwen-Image-2512 | `QwenImagePipeline` (diffusers) | generación de imagen con la LoRA Lightning fusionada y la modulación en tablas ([§22](docs/HNFV10.md)) |
 
 Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le
 falta una pieza no se convierte.
@@ -84,6 +85,16 @@ la torre de visión y el VAE van siempre en FP16:
 target/release/hnf10 convert --model Qwen-Image-2.1-Turbo/ --out hex-image-2.1-turbo-hq8.v10.hnf --escalones todo=hq8
 target/release/hnf10 convert --model Qwen-Image-2.1-Turbo/ --out hex-image-2.1-turbo-hq44.v10.hnf \
     --escalones todo=hq8,text=hq44,dit=hq44
+```
+
+Qwen-Image-2512 se convierte con su LoRA Lightning (`--lora`, `--pasos 8`): la LoRA va fusionada y
+la modulación, que solo depende del paso, va calculada en tablas para esos pasos (un tercio menos de
+DiT). Mismos grupos que FLUX.2 y un escalón más, `hq31_g16` (3,75 bits):
+
+```bash
+target/release/hnf10 convert --model Qwen-Image-2512/ --out qwen-image-2512.v10.hnf \
+    --lora Qwen-Image-2512-Lightning/Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors --pasos 8 \
+    --escalones todo=hq8,text=hq44,dit=hq31_g16
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,

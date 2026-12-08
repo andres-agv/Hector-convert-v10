@@ -8,6 +8,7 @@ pub mod grid_search;
 pub mod compact;
 pub mod hq8;
 pub mod b32;
+pub mod g16;
 
 // Re-exports
 pub use common::*;

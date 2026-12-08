@@ -5,7 +5,10 @@
 //! docs/HQS_FORMATOS.md. Se cuantiza por filas completas, como el conversor, porque los
 //! superbloques son de 256 columnas. De las tablas grandes se toma un trozo de filas.
 //!
-//! uso: escalones --model <checkpoint/> [--filas N] [--importancia <dir>]
+//! uso: escalones --model <checkpoint/> [--filas N] [--importancia <dir>] [--tensor <nombre>]...
+//!
+//! Sin `--tensor` mide unas matrices fijas de un modelo de texto (`model.language_model.`); con él,
+//! las que se nombren, de cualquier checkpoint (un DiT, por ejemplo).
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -20,6 +23,8 @@ struct Args {
     #[arg(long, default_value_t = 2048)] filas: usize,
     /// Directorio de importancia por columna, para medir qué aporta en HQ44.
     #[arg(long)] importancia: Option<PathBuf>,
+    /// Tensores que medir, por su nombre en el checkpoint, en vez de los de un modelo de texto.
+    #[arg(long = "tensor")] tensores: Vec<String>,
 }
 
 fn a_f32(raw: &[u8], dtype: &str, i: usize) -> f32 {
@@ -44,7 +49,7 @@ fn main() -> Result<()> {
     let a = Args::parse();
     let reader = SafetensorReader::from_folder(&a.model)?;
     let p = "model.language_model.";
-    let objetivos: Vec<(&str, String)> = vec![
+    let mut objetivos: Vec<(&str, String)> = vec![
         ("atención q", format!("{p}layers.0.self_attn.q_proj.weight")),
         ("atención o", format!("{p}layers.0.self_attn.o_proj.weight")),
         ("MLP gate", format!("{p}layers.0.mlp.gate_proj.weight")),
@@ -52,6 +57,9 @@ fn main() -> Result<()> {
         ("embedding", format!("{p}embed_tokens.weight")),
         ("tabla PLE", format!("{p}embed_tokens_per_layer.weight")),
     ];
+    if !a.tensores.is_empty() {
+        objetivos = a.tensores.iter().map(|t| ("", t.clone())).collect();
+    }
 
     println!("{:<12} {:>9} {:>8}  {}", "tensor", "columnas", "filas", "error L2 relativo por formato");
     for (etiqueta, nombre) in &objetivos {
@@ -62,9 +70,13 @@ fn main() -> Result<()> {
         let raw = reader.read_raw(nombre)?;
         let original: Vec<f32> = (0..filas * cols).map(|i| a_f32(raw, &dtype, i)).collect();
 
+        let etiqueta = if etiqueta.is_empty() { nombre.as_str() } else { etiqueta };
         let mut linea = format!("{etiqueta:<12} {cols:>9} {filas:>8}  ");
-        for formato in ["hq31", "hq44", "hq52", "hq62", "hq8"] {
+        for formato in ["hq31_g16", "hq31", "hq44", "hq52", "hq62", "hq8"] {
             let (bytes, vuelta) = match formato {
+                "hq31_g16" => (helios_convert_v10::hqs::g16::size(original.len()),
+                            helios_convert_v10::hqs::g16::dequantize(
+                                &helios_convert_v10::hqs::g16::quantize(&original), original.len())),
                 "hq31" => (helios_convert_v10::hqs::hq31_size(original.len()),
                             helios_convert_v10::hqs::dequantize_hq31(
                                 &helios_convert_v10::hqs::quantize_hq31(&original, true), original.len())),

@@ -324,6 +324,7 @@ impl Metadata {
             "fp16" | "bf16" => Some(elements * 2),
             "int8" => Some(elements),
             "hq44" => block(152),
+            "hq31_g16" => block(crate::hqs::g16::BLOCK as u64),
             "hq52" => block(184),
             "hq62" => block(264),
             "hq8" => block(272),

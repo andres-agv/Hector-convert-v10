@@ -177,6 +177,7 @@ pub(crate) fn stored_bytes(dtype: &str, elements: u64) -> u64 {
         "hq8" => crate::hqs::hq8_size(elements as usize) as u64,
         "hq52" => crate::hqs::hq52_size(elements as usize) as u64,
         "hq44" => elements / 256 * 152,
+        "hq31_g16" => crate::hqs::g16::size(elements as usize) as u64,
         "q8_b32" | "iq4nl_b32" => crate::hqs::b32::size(dtype, elements as usize).unwrap() as u64,
         _ => elements * 2,
     }
@@ -457,6 +458,7 @@ pub(crate) fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp:
                 "hq52" if imp.is_empty() => w.write_all(&crate::hqs::quantize_hq52(&values))?,
                 "hq52" => w.write_all(&crate::hqs::quantize_hq52_weighted(&values, row, imp)?)?,
                 "q8_b32" | "iq4nl_b32" => w.write_all(&crate::hqs::b32::quantize(t.dtype, &values))?,
+                "hq31_g16" => w.write_all(&crate::hqs::g16::quantize(&values))?,
                 // Sin calibrar (`imp` vacía), importancia 1 en todas las columnas.
                 _ => w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?,
             }

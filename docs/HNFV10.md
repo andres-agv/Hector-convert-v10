@@ -762,3 +762,77 @@ GGUF de Unsloth en llama.cpp `5c28615` (con `GGML_CUDA_FORCE_CUBLAS`: su MMQ de 
 - Con la visión (`add-vision`, 1,15 GB en FP16) el fichero ocupa 18,08 GB. Publicado en
   [hex-community/gemma4-26b-a4b-it-vision](https://huggingface.co/hex-community/gemma4-26b-a4b-it-vision)
   (2026-12-08).
+
+## 22. Qwen-Image-2512 con Lightning: modulación en tablas y `hq31_g16` (2026-12-08)
+
+`hnf10 convert --model Qwen-Image-2512/ --lora <Lightning.safetensors> --pasos 8` la reconoce por el
+`model_index.json` de diffusers (`QwenImagePipeline`). Licencia Apache 2.0, igual que la LoRA
+(`lightx2v/Qwen-Image-2512-Lightning`). Componentes de pesos:
+
+| id | tipo | componente | origen | tensores |
+|---|---|---|---|---|
+| 1 | 1 texto | `text.*`, el texto del Qwen2.5-VL 7B | `text_encoder/` | 2 + 12 por capa (las 28) |
+| 5 | 5 difusión | `dit.*`, el MMDiT con la LoRA fusionada | `transformer/` y la LoRA | 8 + 30 por bloque, 6 menos en el último |
+| 6 | 6 autoencoder | `vae.*`, codificador y decodificador | `vae/` | todos los del checkpoint |
+
+más tokenizer (`tokenizer/`: `vocab.json`, `merges.txt` y los tokens añadidos), plantilla y la
+configuración TNIH del texto. La torre de visión del Qwen2.5-VL no va: generar desde texto no la usa.
+
+- **Codificador**: un Qwen2 denso por el camino general (sesgo en q/k/v, sin norma de q/k). La
+  tubería usa `hidden_states[-1]` de transformers, que es la salida *después* de la norma final, así
+  que la norma va (`text.final_norm.weight`) y la cabeza no. El prompt va en una plantilla en crudo
+  (propiedad `image_prompt_t2i`) y se quitan sus 34 primeros tokens (`image_prompt_drop`).
+- **LoRA fusionada**: `W + alpha/rango · up·down` en las 12 lineales de cada bloque que toca (alpha 8,
+  rango 64). No toca la modulación. Las de la salida de texto del último bloque no se usan.
+- **Modulación en tablas**: `img_mod`, `txt_mod` y `norm_out.linear` solo dependen del paso de tiempo;
+  con Lightning los pasos son fijos y no dependen del tamaño (desplazamiento exponencial con
+  `base_shift = max_shift = log 3`). La conversión calcula su salida para cada paso como la tubería
+  (el paso en BF16 dividido entre 1000, embebido sinusoidal de 256, lineales en BF16) y guarda:
+  `dit.blockN.img.mod` y `dit.blockN.txt.mod` `[pasos, 6·3072]` (shift1, scale1, gate1, shift2,
+  scale2, gate2) y `dit.norm_out.mod` `[pasos, 2·3072]` (scale, shift), en FP16. Son 6,8B parámetros
+  menos (un tercio del DiT) a cambio de 35 MB. Tampoco va el embebido del tiempo.
+- **DiT**, por corriente (`img` la imagen, `txt` el texto): `dit.blockN.{img,txt}.{q,k,v,o}` (peso y
+  sesgo), `.{q_norm,k_norm}` (RMS), `.{mlp_up,mlp_down}` (peso y sesgo; GELU tanh entre medias).
+  Fuera de los bloques: `dit.img_in`, `dit.txt_norm` (RMS), `dit.txt_in`, `dit.proj_out`. El último
+  bloque no trae `txt.o` ni `txt.mlp_*`.
+- **VAE**: `vae.` + el nombre del checkpoint, en FP16. Es el de Wan 2.1, con convoluciones causales 3D;
+  para una imagen sola cada núcleo se queda en 2D, `[salida, entrada, kh, kw]`, con su última rebanada
+  temporal (las anteriores caen sobre el relleno de ceros), y las `time_conv`, que diffusers se salta
+  en el primer cuadro, no van.
+
+Propiedades de la configuración:
+
+| clave | valor | qué es |
+|---|---|---|
+| `image_family` | `qimage2512` | familia del generador |
+| `image_prompt_t2i`, `image_prompt_drop`, `image_prompt_max_tokens` | plantilla, 34, 1024 | |
+| `dit_layers`, `dit_heads`, `dit_head_dim`, `dit_mlp_hidden` | 60, 24, 128, 12288 | |
+| `dit_in_channels`, `dit_out_channels`, `dit_patch`, `dit_context_dim` | 64, 16, 2, 3584 | |
+| `dit_rope_axes`, `dit_rope_theta`, `dit_norm_eps` | `16,56,56`, 10000, 1e-6 | `QwenEmbedRope` con `scale_rope` |
+| `image_schedule`, `image_sigmas`, `image_default_steps` | `lightning`, 8 sigmas, 8 | una fila de cada tabla por sigma, en orden; el último paso va a 0 |
+| `image_output_resolution`, `image_size_multiple` | 1024, 16 | |
+| `vae_latent_channels`, `vae_base_dim`, `vae_dim_mult`, `vae_res_blocks` | 16, 96, `1,2,4,4`, 2 | |
+| `vae_temporal_downsample`, `vae_scale`, `vae_latents_mean`, `vae_latents_std` | `0,1,1`, 8, 16 valores cada una | |
+
+**`hq31_g16`** (`src/hqs/g16.rs`): el HQ31 con grupos de 16 en vez de 8, 120 bytes por superbloque de
+256 (3,75 bits): `d_scale`, `d_min`, `min_base` en FP16, 2 de relleno, escalas de grupo en 4 bits
+(8 bytes), mínimos en 4 bits (8 bytes) y los 256 valores de 3 bits (3 bytes por cada 8). Peso =
+q · (`d_scale` · s/15) / 7 + `min_base` + `d_min` · m/15. Cada grupo prueba todas las escalas útiles con
+los mínimos posibles. Error L2 en el DiT: 11,2-14,6 % (HQ31: 10,3-12,4 %; `Q3_K` de llama.cpp con
+3,44 bits, 15,4-21,7 %). A ojo, con la modulación en tablas y la LoRA fusionada, las imágenes salen
+como con NF4 de bitsandbytes y con el GGUF `Q3_K_M` de Unsloth; con grupos de 8 no se ven mejor.
+
+Tokenizer: el checkpoint no trae `tokenizer.json` (transformers lo arma con `vocab.json` y
+`merges.txt`), así que la conversión escribe uno con la parte de Qwen2 (BPE por bytes, la expresión de
+pretokenizado de Qwen2 y NFC) y el vocabulario vacío para que el HTF tome el de `vocab.json`. Sin eso
+el HTF partía el texto sin espacios. Comprobado con el tokenizer del motor: mismos ids que
+transformers en las seis indicaciones de prueba, uno con emojis y kanji y otro con tabuladores y
+saltos dobles.
+
+Conversión con `--escalones todo=hq8,text=hq44,dit=hq31_g16` (16 min, 16 hilos): 10,68 GB, de ellos
+6,39 GB el DiT, 4,2 GB el codificador y 90 MB el VAE; 717 matrices con la LoRA. `--bloques N` deja
+solo los N primeros bloques del DiT (para pruebas: el último de ellos hace de último). La referencia
+con volcados es `tools/qimage/qimage2512_ref.py` del motor (`--dit-bloques N` para el mismo recorte);
+`cargo test -- --ignored tables_match` compara las tablas de un HNF con sus volcados: con 2 bloques, un
+0,17-0,24 % de diferencia en todos los pasos, el redondeo de BF16 (las tablas siguen la tubería en
+BF16 y la referencia calcula en FP32).

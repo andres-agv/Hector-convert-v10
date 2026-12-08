@@ -164,6 +164,13 @@ impl SafetensorReader {
         Ok(Self { files, tensor_to_file })
     }
     
+    /// Un solo fichero, como una LoRA que comparte carpeta con otras.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let file = SafetensorFile::open(path)?;
+        let tensor_to_file = file.tensor_names().map(|name| (name.to_string(), 0)).collect();
+        Ok(Self { files: vec![file], tensor_to_file })
+    }
+
     /// Número total de tensores
     pub fn len(&self) -> usize {
         self.tensor_to_file.len()
