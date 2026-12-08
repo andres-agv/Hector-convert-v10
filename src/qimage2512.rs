@@ -731,10 +731,13 @@ mod tests {
             (t.shape.iter().map(|&d| d as usize).collect(), raw.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
         };
         let mut worst = 0f32;
-        for block in 0.. {
-            if !reference.join(format!("step0_mod_block{block}.npy")).exists() {
-                if block > 1 { break; } else { continue; }
-            }
+        // Los bloques que traiga la referencia (el primero y el último).
+        let mut blocks: Vec<usize> = std::fs::read_dir(&reference).unwrap().filter_map(|e| {
+            e.ok()?.file_name().to_str()?.strip_prefix("step0_mod_block")?.strip_suffix(".npy")?.parse().ok()
+        }).collect();
+        blocks.sort();
+        assert!(!blocks.is_empty(), "la referencia no trae step0_mod_block*.npy");
+        for block in blocks {
             let (shape, img) = table(&format!("dit.block{block}.img.mod"));
             let (_, txt) = table(&format!("dit.block{block}.txt.mod"));
             let width = shape[1];
