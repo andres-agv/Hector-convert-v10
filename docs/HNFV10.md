@@ -495,6 +495,8 @@ de modelos, código Python y documentación de Hex-core, ajenos a los dos corpus
 
 | variante | tamaño | técnico | narrativa |
 |---|---:|---:|---:|
+| `todo=hq44,mlp=hq31_g16` + importancia | 4,72 GB | 88,9 % | 88,7 % |
+| `todo=hq44,mlp=hq31_g16,mlp_down=hq44` + importancia | 4,92 GB | 89,7 % | 90,1 % |
 | `todo=hq44` | 5,33 GB | 91,1 % | 89,1 % |
 | **`todo=hq44` + importancia** | **5,33 GB** | **93,5 %** | **93,5 %** |
 | `todo=hq8,mlp=hq44,head=hq44` | 6,79 GB | 93,5 % | 93,2 % |
@@ -512,6 +514,11 @@ de modelos, código Python y documentación de Hex-core, ajenos a los dos corpus
   ponderado, como en HQ44, con el mismo formato. Sube la HQ5 de 95,7 a 97,4 % en técnico
   (p = 0,021) y la deja igual en narrativa; queda 1,5 puntos por debajo de `todo=hq8`.
 - `todo=hq8` es el único sin pérdida.
+- **MLP en 3 bits** (2026-12-09, para tarjetas de 6 GB): `hq31_g16` con importancia en la MLP
+  pierde 4,7 puntos frente al HQ44 con importancia (p = 2e-04 y 7e-07) y deja el texto en 4,72 GB;
+  con 8k de contexto ocupa 4,9 GB de VRAM (el HQ44, 5,5). Dejar el `mlp.down` en HQ44 cuesta 0,2 GB y
+  no mejora de forma significativa (p = 0,44 y 0,06). La referencia se recalculó ese día y el HQ44
+  dio las mismas cifras que en la tabla.
 - Escalones elegidos para el 9B: `todo=hq44` + importancia para 8 GB de VRAM y
   `todo=hq8,mlp=hq52` + importancia para 10-12 GB. Con 8k de contexto ocupan 6,6 y 8,6 GB de
   VRAM medidos en una 4070 Ti; el embedding va en RAM.

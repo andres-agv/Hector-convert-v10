@@ -65,7 +65,8 @@ enum Command {
         /// `<nombre del peso en el checkpoint>.f32` por matriz; en los expertos, [expertos, columnas].
         #[arg(long)] importance: Option<PathBuf>,
         /// Qwen3.5 y Qwen4: escalón por grupo de matrices, `grupo=escalón` separados por comas.
-        /// Grupos emb, head, attn, lin, mlp, experts y todo; escalones fp16, hq8, hq52 y hq44.
+        /// Grupos emb, head, attn, lin, mlp, mlp_down, experts y todo; escalones fp16, hq8, hq52,
+        /// hq44 y hq31_g16.
         /// En el Qwen4, `ple` es la tabla de n-gramas: fp16, q8 o iq4nl. Sin esto, todo en
         /// FP16. Ejemplo: `todo=hq8,experts=hq44,ple=iq4nl`. En FLUX.2 los grupos son text
         /// (codificador), dit (bloques del DiT), io (el resto del DiT) y todo.

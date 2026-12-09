@@ -85,7 +85,7 @@ pub struct Options<'a> {
 fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     let Some(dir) = dir else { return Ok(Vec::new()) };
     // El embedding es una tabla: se leen sus filas enteras, no se multiplica por una entrada.
-    let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52";
+    let calibrated = t.dtype == crate::hqs::v4::DTYPE || t.dtype == "hq52" || t.dtype == crate::hqs::g16::DTYPE;
     // Los expertos, [expertos, filas, columnas]: una importancia por experto, seguidas.
     let experts = t.shape.len() == 3 && t.canonical.contains(".moe.experts.");
     if !calibrated || !(t.shape.len() == 2 || experts) || t.canonical.ends_with("token_embedding.weight") {
@@ -103,18 +103,20 @@ fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
 pub struct Levels {
     pub emb: &'static str, pub head: &'static str, pub attn: &'static str,
     pub lin: &'static str, pub mlp: &'static str, pub experts: &'static str,
+    /// `mlp.down` aparte del resto de la MLP (grupo `mlp_down`); `None`: el de la MLP.
+    pub mlp_down: Option<&'static str>,
     /// La tabla de n-gramas del Qwen4: fp16, o por bloques de 32 (q8 o iq4nl).
     pub ple: &'static str,
 }
 
 impl Levels {
     pub fn fp16() -> Self {
-        Levels { emb: "fp16", head: "fp16", attn: "fp16", lin: "fp16", mlp: "fp16", experts: "fp16", ple: "fp16" }
+        Levels { emb: "fp16", head: "fp16", attn: "fp16", lin: "fp16", mlp: "fp16", experts: "fp16", mlp_down: None, ple: "fp16" }
     }
 
     /// `grupo=escalón` separados por comas, sobre una base en FP16. Grupos: `emb`, `head`,
-    /// `attn`, `lin`, `mlp`, `experts`, `ple` y `todo`. Escalones: `fp16`, `hq8`, `hq52`,
-    /// `hq44`. Los expertos solo admiten `fp16` o `hq44`, que es lo que lee el MoE del motor.
+    /// `attn`, `lin`, `mlp`, `mlp_down` (solo `mlp.down`, pisa a `mlp`), `experts`, `ple` y `todo`.
+    /// Escalones: `fp16`, `hq8`, `hq52`, `hq44` y `hq31_g16` (3 bits, para tarjetas de 6 GB). Los expertos solo admiten `fp16` o `hq44`, que es lo que lee el MoE del motor.
     /// La tabla de n-gramas (`ple`, Qwen4) va aparte: `fp16`, `q8` o `iq4nl`, por bloques de
     /// 32 para que cada fila se lea sola; `todo` no la toca.
     pub fn parse(spec: &str) -> Result<Self> {
@@ -132,15 +134,17 @@ impl Levels {
             let level = match level {
                 "fp16" => "fp16", "hq8" | "hq8k" => "hq8", "hq52" | "hq52k" => "hq52",
                 "hq44" | "hq44k" => crate::hqs::v4::DTYPE,
-                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52 o hq44)"),
+                "hq31_g16" => crate::hqs::g16::DTYPE,
+                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52, hq44 o hq31_g16)"),
             };
             match group {
                 "emb" => levels.emb = level, "head" => levels.head = level, "attn" => levels.attn = level,
                 "lin" => levels.lin = level, "mlp" => levels.mlp = level, "experts" => levels.experts = level,
+                "mlp_down" => levels.mlp_down = Some(level),
                 "todo" => {
                     levels = Levels { emb: level, head: level, attn: level, lin: level, mlp: level, ..levels };
                 }
-                other => bail!("grupo desconocido: {other} (emb, head, attn, lin, mlp, experts, ple o todo)"),
+                other => bail!("grupo desconocido: {other} (emb, head, attn, lin, mlp, mlp_down, experts, ple o todo)"),
             }
         }
         ensure!(levels.experts == "fp16" || levels.experts == crate::hqs::v4::DTYPE,
@@ -149,7 +153,8 @@ impl Levels {
     }
 
     pub fn describe(&self) -> String {
-        format!("emb={},head={},attn={},lin={},mlp={},experts={},ple={}", self.emb, self.head, self.attn, self.lin, self.mlp,
+        let down = self.mlp_down.map(|d| format!(",mlp_down={d}")).unwrap_or_default();
+        format!("emb={},head={},attn={},lin={},mlp={}{down},experts={},ple={}", self.emb, self.head, self.attn, self.lin, self.mlp,
             self.experts, self.ple)
     }
 
@@ -162,7 +167,8 @@ impl Levels {
             "lm_head" => self.head,
             "attn.q_proj" | "attn.k_proj" | "attn.v_proj" | "attn.o_proj" => self.attn,
             "lin.qkv" | "lin.z" | "lin.out" => self.lin,
-            "mlp.gate" | "mlp.up" | "mlp.down" => self.mlp,
+            "mlp.down" => self.mlp_down.unwrap_or(self.mlp),
+            "mlp.gate" | "mlp.up" => self.mlp,
             "moe.experts.gate_up" | "moe.experts.down" => self.experts,
             "ple.ngram_table" => {
                 ensure!(self.ple == "fp16" || (shape.len() == 2 && shape[1] % crate::hqs::b32::BLOCK == 0),
@@ -467,7 +473,8 @@ pub(crate) fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp:
                 "hq52" if imp.is_empty() => w.write_all(&crate::hqs::quantize_hq52(&values))?,
                 "hq52" => w.write_all(&crate::hqs::quantize_hq52_weighted(&values, row, imp)?)?,
                 "q8_b32" | "iq4nl_b32" => w.write_all(&crate::hqs::b32::quantize(t.dtype, &values))?,
-                "hq31_g16" => w.write_all(&crate::hqs::g16::quantize(&values))?,
+                "hq31_g16" if imp.is_empty() => w.write_all(&crate::hqs::g16::quantize(&values))?,
+                "hq31_g16" => w.write_all(&crate::hqs::g16::quantize_weighted(&values, row, imp)?)?,
                 // Sin calibrar (`imp` vacía), importancia 1 en todas las columnas.
                 _ => w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?,
             }

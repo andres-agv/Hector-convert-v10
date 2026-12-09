@@ -42,8 +42,8 @@ fn f16_toward(x: f32, up: bool) -> f16 {
     f16::from_bits(next)
 }
 
-/// Lo que guarda un grupo: escala, mínimo y los 16 valores.
-fn best_group(x: &[f32], d_scale: f32, d_min: f32, min_base: f32) -> (u8, u8, [u8; GROUP]) {
+/// Lo que guarda un grupo: escala, mínimo y los 16 valores. `w` pesa el error de cada valor.
+fn best_group(x: &[f32], w: &[f32], d_scale: f32, d_min: f32, min_base: f32) -> (u8, u8, [u8; GROUP]) {
     let (lo, hi) = x.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
     let range = hi - lo;
     // Con 7 pasos, una escala que no llega a media amplitud no gana nunca: se salta.
@@ -59,10 +59,10 @@ fn best_group(x: &[f32], d_scale: f32, d_min: f32, min_base: f32) -> (u8, u8, [u
         for m in m_lo..=m_hi {
             let min_f = min_base + d_min * (m as f32 / 15.0);
             let mut err = 0f32;
-            for &v in x {
+            for (&v, &wv) in x.iter().zip(w) {
                 let q = if step > 0.0 { ((v - min_f) / step).round().clamp(0.0, 7.0) } else { 0.0 };
                 let d = q * step + min_f - v;
-                err += d * d;
+                err += wv * d * d;
             }
             if err < best.0 { best = (err, s, m); }
         }
@@ -77,7 +77,7 @@ fn best_group(x: &[f32], d_scale: f32, d_min: f32, min_base: f32) -> (u8, u8, [u
     (s, m, q)
 }
 
-fn superblock(x: &[f32; SUPER]) -> [u8; BLOCK] {
+fn superblock(x: &[f32; SUPER], w: &[f32; SUPER]) -> [u8; BLOCK] {
     let mut lo = [0f32; GROUPS];
     let mut range = [0f32; GROUPS];
     for g in 0..GROUPS {
@@ -96,7 +96,8 @@ fn superblock(x: &[f32; SUPER]) -> [u8; BLOCK] {
     out[4..6].copy_from_slice(&min_base.to_le_bytes());
     let mut codes = [0u8; SUPER];
     for g in 0..GROUPS {
-        let (s, m, q) = best_group(&x[g * GROUP..(g + 1) * GROUP], d_scale.to_f32(), d_min.to_f32(), min_base.to_f32());
+        let (s, m, q) = best_group(&x[g * GROUP..(g + 1) * GROUP], &w[g * GROUP..(g + 1) * GROUP], d_scale.to_f32(),
+            d_min.to_f32(), min_base.to_f32());
         let shift = if g % 2 == 0 { 4 } else { 0 };
         out[8 + g / 2] |= s << shift;
         out[16 + g / 2] |= m << shift;
@@ -115,9 +116,27 @@ pub fn quantize(data: &[f32]) -> Vec<u8> {
     let blocks: Vec<[u8; BLOCK]> = data.par_chunks(SUPER).map(|c| {
         let mut x = [0f32; SUPER];
         x[..c.len()].copy_from_slice(c);
-        superblock(&x)
+        superblock(&x, &[1.0; SUPER])
     }).collect();
     blocks.concat()
+}
+
+/// Como `quantize`, con la importancia de cada columna (`cols` por fila, múltiplo de 256): el error
+/// de cada peso cuenta importancia · √(2·media(x²) + x²), como en el HQ52 con importancia.
+pub fn quantize_weighted(data: &[f32], cols: usize, imp: &[f32]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(cols > 0 && cols % SUPER == 0, "hq31_g16 con importancia pide filas de superbloques enteros");
+    anyhow::ensure!(data.len() % cols == 0, "los valores no son un número entero de filas");
+    anyhow::ensure!(imp.len() == cols, "la importancia tiene que traer un valor por columna");
+    anyhow::ensure!(imp.iter().all(|v| v.is_finite() && *v >= 0.0), "importancia no finita o negativa");
+    let blocks: Vec<[u8; BLOCK]> = data.par_chunks(SUPER).enumerate().map(|(i, c)| {
+        let x: &[f32; SUPER] = c.try_into().unwrap();
+        let col = (i * SUPER) % cols;
+        let sigma2 = 2.0 * x.iter().map(|v| v * v).sum::<f32>() / SUPER as f32;
+        let mut w = [0f32; SUPER];
+        for k in 0..SUPER { w[k] = imp[col + k] * (sigma2 + x[k] * x[k]).sqrt(); }
+        superblock(x, &w)
+    }).collect();
+    Ok(blocks.concat())
 }
 
 pub fn dequantize(data: &[u8], elements: usize) -> Vec<f32> {
@@ -185,6 +204,19 @@ mod tests {
         assert!(e < 0.14, "error {e}");
         let hq31 = crate::hqs::dequantize_hq31(&crate::hqs::quantize_hq31(&x, true), x.len());
         assert!(e > l2(&x, &hq31), "con grupos de 16 no puede quedar por debajo del HQ31");
+    }
+
+    #[test]
+    fn importance_moves_error_to_unimportant_columns() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let x: Vec<f32> = (0..256 * 32).map(|_| rng.gen_range(-0.05f32..0.05)).collect();
+        // Uniforme: igual que sin importancia.
+        assert_eq!(quantize_weighted(&x, 256, &[1.0; 256]).unwrap().len(), quantize(&x).len());
+        // Las columnas pares importan mil veces más: dentro de cada grupo, su error tiene que bajar.
+        let imp: Vec<f32> = (0..256).map(|c| if c % 2 == 0 { 1000.0 } else { 1.0 }).collect();
+        let (plain, weighted) = (dequantize(&quantize(&x), x.len()), dequantize(&quantize_weighted(&x, 256, &imp).unwrap(), x.len()));
+        let half = |y: &[f32]| -> f32 { x.chunks(256).zip(y.chunks(256)).map(|(a, b)| (0..256).step_by(2).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>()).sum() };
+        assert!(half(&weighted) < half(&plain), "la importancia no protege las columnas importantes");
     }
 
     #[test]
