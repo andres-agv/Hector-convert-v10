@@ -836,3 +836,28 @@ con volcados es `tools/qimage/qimage2512_ref.py` del motor (`--dit-bloques N` pa
 `cargo test -- --ignored tables_match` compara las tablas de un HNF con sus volcados: con 2 bloques, un
 0,17-0,24 % de diferencia en todos los pasos, el redondeo de BF16 (las tablas siguen la tubería en
 BF16 y la referencia calcula en FP32).
+
+## 23. Inkling 2 Mini: texto (2026-12-09)
+
+`hnf10 convert --model Inkling-2-Mini/` lo reconoce por `model_type: inkling2_loop` en `config.json`.
+Licencia Apache 2.0. Lee el checkpoint con sus nombres originales (`model.llm.*`); la referencia de
+nombres es `conversion_mapping.py` de transformers (`inkling2`, `inkling2_text`, `inkling2_loop_text`).
+La torre de visión y el MTP (`mtp.safetensors`) quedan fuera por ahora.
+
+Componentes: 1 texto, 2 tokenizer, 3 configuración, 4 plantilla. Los nombres canónicos están en la
+tabla de `src/inkling2.rs`. Lo que no es de una GEMM grande va en FP16, salvo lo que el checkpoint
+trae en FP32 (las consultas del residuo por bloques y de los mensajes, el sesgo del enrutador), que
+se queda en FP32. `token_embedding` y `lm_head` van sin las filas de relleno del vocabulario.
+
+Los expertos vienen en NVFP4 (dos E2M1 por byte, el par en el nibble bajo; una escala E4M3 por 16 y
+un factor por experto `amax / outer_scale_denominator`) en 23 capas y en MXFP8 (E4M3 con una escala
+E8M0 por 32) en la última. Se descuantizan a FP32 y van a FP16 o HQ44: el HNF tiene que ir en todas
+las series RTX, y el NVFP4 solo lo calcula Blackwell. `w13` viene intercalado (fila par gate, impar
+up) y se guarda con todas las gate y luego todas las up. En HQ44, `down` lleva columnas de ceros hasta
+un múltiplo de 256 (`logical_last` dice las de verdad).
+
+Propiedades: `text_family = inkling2`, `layer_types` (`s` local, `g` global), `loop_start`, `loop_end`,
+`loop_passes`, `loop_gate_rank`, `attn_res_block`, `sliding_window`, `rel_extent`, `rel_dim`,
+`sconv_kernel`, `log_scaling_floor`, `log_scaling_alpha`, `qk_clip`, `rel_clip`, `mlp_gate_softcap`,
+`mlp_up_softcap`, `final_logit_softcapping`, `moe_route_scale`, `moe_experts`, `moe_top_k`,
+`moe_intermediate`.

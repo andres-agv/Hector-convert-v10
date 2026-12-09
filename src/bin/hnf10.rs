@@ -176,6 +176,21 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             anyhow::ensure!(lora.is_none() && bloques.is_none(), "--lora y --bloques son de Qwen-Image-2512");
+            if helios_convert_v10::inkling2::is_inkling2(&model) {
+                // Inkling 2 Mini, con sus nombres originales: escalones por --escalones (emb, head, attn, experts).
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none()
+                    && attention.is_none() && attention_v.is_none() && mlp.is_none() && mlp_down.is_none() && like.is_none()
+                    && importance.is_none(),
+                    "Inkling 2 elige formato con --escalones (emb, head, attn, experts o todo); la visión aún no se convierte");
+                let levels = match &escalones {
+                    Some(spec) => helios_convert_v10::inkling2::Levels::parse(spec)?,
+                    None => helios_convert_v10::inkling2::Levels::fp16(),
+                };
+                let identity = helios_convert_v10::inkling2::convert(&helios_convert_v10::inkling2::Options {
+                    model: &model, out: &out, commit: &commit, levels })?;
+                println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                return Ok(());
+            }
             if helios_convert_v10::qimage21::is_qimage21(&model) {
                 // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
