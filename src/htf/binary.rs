@@ -96,7 +96,7 @@ pub struct TextDomainConfigBin {
     pub num_added_tokens: u16,
     pub encoding_type: u8,
     pub flags: u8,
-    pub pre_tokenizer_type: u8, // 0=default, 1=split-space-merged-with-previous
+    pub pre_tokenizer_type: u8, // 0=default, 1=split-space-merged-with-previous, 2=regex o200k
     pub decoder_type: u8,       // 0=default, 1=replace U+2581 with space
     pub behaviour_flags: u8,    // bit0=add_bos_token
     pub normalizer_type: u8,    // 1=replace ASCII space with U+2581
@@ -152,7 +152,7 @@ impl TextDomainConfigBin {
                 .get("pre_tokenizer")
                 .and_then(|v| v.get("behavior"))
                 .and_then(Value::as_str) == Some("MergedWithPrevious")
-        { 1 } else { 0 };
+        { 1 } else if o200k_split(config.get("pre_tokenizer")) { 2 } else { 0 };
         let decoder_type = if config
             .get("decoder")
             .map(|v| v.to_string().contains('▁'))
@@ -622,8 +622,27 @@ impl CodeDomainConfigBin {
 // TESTS
 // ============================================================================
 
+/// ¿Trocea con la regex de tipo o200k (GPT-4o, Inkling 2)? Números de 1 a 3 cifras y las marcas
+/// (\p{M}) dentro de las palabras; el motor la tiene escrita aparte de la de Qwen
+/// (`pre_tokenizer_type` 2) y no le aplica NFC.
+fn o200k_split(pre: Option<&Value>) -> bool {
+    let text = pre.map(|v| v.to_string()).unwrap_or_default();
+    text.contains(r"\\p{N}{1,3}") && text.contains(r"\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_o200k_split_is_told_apart_from_qwen() {
+        let o200k = serde_json::json!({"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex":
+            "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|\\p{N}{1,3}"}}]});
+        let qwen = serde_json::json!({"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex":
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}"}}]});
+        assert!(super::o200k_split(Some(&o200k)));
+        assert!(!super::o200k_split(Some(&qwen)));
+        assert!(!super::o200k_split(None));
+    }
     use super::*;
     
     #[test]

@@ -861,3 +861,8 @@ Propiedades: `text_family = inkling2`, `layer_types` (`s` local, `g` global), `l
 `sconv_kernel`, `log_scaling_floor`, `log_scaling_alpha`, `qk_clip`, `rel_clip`, `mlp_gate_softcap`,
 `mlp_up_softcap`, `final_logit_softcapping`, `moe_route_scale`, `moe_experts`, `moe_top_k`,
 `moe_intermediate`.
+
+El tokenizer trocea con una regex de tipo o200k (la de GPT-4o: números de 1 a 3 cifras, mayúsculas y
+minúsculas por separado y las marcas `\p{M}` dentro de la palabra) y sin normalizador. El HTF lo dice
+con `pre_tokenizer_type` 2, que se pone cuando el `pre_tokenizer` de `tokenizer.json` trae esa regex;
+el motor la tiene escrita aparte de la de Qwen y no aplica NFC con ella.
