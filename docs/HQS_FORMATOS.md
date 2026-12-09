@@ -1,7 +1,6 @@
 # Formatos HQS: cuáles valen
 
-Revisión del 2026-11-02, medida sobre pesos reales de Gemma 4 26B y contrastada con
-Unsloth UD-Q4_K_M. Error: L2 relativo de los pesos frente al BF16 original, en seis
+Revisión del 2026-11-02, medida sobre pesos reales de Gemma 4 26B. Error: L2 relativo de los pesos frente al BF16 original, en seis
 tensores (atención q y o, down de la MLP compartida, gate/up y down de expertos, filas
 del embedding), con el relleno a 256 de GM4X.
 
@@ -12,16 +11,15 @@ los leen como los de hoy, y `--escalones` y `--like` aceptan también los nombre
 
 ## Escalones vigentes
 
-| Escalón | Formato | Bytes/256 | Bits/peso | Error | Equivalente llama.cpp |
-|---|---|---:|---:|---:|---|
-| 4 bits | HQ44 (`hq44`, HQS v4) | 152 | 4,75 | ~6 % | Q4_K: 7,1 % con matriz de importancia |
-| 5 bits | HQ52 | 184 | 5,75 | 3,46 % | Q5_1: 3,5 % |
-| 8 bits | **HQ8**, nuevo | 272 | 8,50 | 0,56 % | Q8_0: 0,555 % |
-| Sin pérdida | FP16 | 512 | 16 | 0 % para valores BF16 | — |
+| Escalón | Formato | Bytes/256 | Bits/peso | Error |
+|---|---|---:|---:|---:|
+| 4 bits | HQ44 (`hq44`, HQS v4) | 152 | 4,75 | ~6 % |
+| 5 bits | HQ52 | 184 | 5,75 | 3,46 % |
+| 8 bits | **HQ8**, nuevo | 272 | 8,50 | 0,56 % |
+| Sin pérdida | FP16 | 512 | 16 | 0 % para valores BF16 |
 
-En el modelo entero, los expertos HQ44 rinden igual que los de Unsloth a igual tamaño:
-KL frente al original de 0,544 los nuestros y 0,541 los suyos, con la parte densa sin
-cuantizar en ambos. El error no venía del formato sino del reparto: atención y MLP
+En el modelo entero, con la parte densa sin cuantizar, los expertos HQ44 se apartan del
+original una KL de 0,544. El error no venía del formato sino del reparto: atención y MLP
 compartida son pequeñas y muy sensibles, y no deben bajar de 8 bits.
 
 ## HQ8

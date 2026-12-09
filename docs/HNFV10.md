@@ -426,23 +426,6 @@ mismo banco (1.505 posiciones, árbitro oficial), partiendo del compacto calibra
 frente a 0,19 GB por 3,2 puntos que sí. Es la tercera confirmación de la regla del 26B —atención y
 MLP compartida no bajan de 8 bits— y explica el salto del v9.1 al compacto.
 
-#### Frente al Q4_K_M de Unsloth
-
-Sus pesos dequantizados con `gguf.dequantize`, pasados a safetensors y convertidos con el perfil q8,
-corren en Héctor y se miden con el mismo árbitro: así se mide **su cuantización** sin heredar su
-inferencia, que en Gemma 4 pierde un 12 % ya sin cuantizar (README de `quant_bench`). Encima lleva
-nuestro HQ8 (0,56 %), que le perjudica poco y en su contra.
-
-| modelo | texto | visión | total | acierto |
-|---|---:|---:|---:|---:|
-| HQS compacto, atención y embedding HQ52 | 4,67 GB | 0,34 GB | **5,01 GB** | **89,0 %** |
-| Q4_K_M + `mmproj-F16` | 4,98 GB | 0,99 GB | 5,97 GB | 86,1 % |
-
-A igual presupuesto de texto les saca 2,9 puntos (p = 0,0030; por corpus, narrativa p = 0,059 y
-técnico p = 0,022, misma dirección). Su reparto es el inverso del nuestro: Q4_K en atención y
-embedding —hasta 9,13 % de error L2 en `layers.23.self_attn.v_proj`—, Q5_K en `ffn_down` y en la
-tabla PLE, Q6_K en las capas de los extremos, y la torre visual sin cuantizar.
-
 #### El L2 de los pesos no predice la calidad
 
 `src/bin/escalones.rs` saca la curva tamaño/error sobre pesos reales. Reproduce la tabla de
@@ -472,11 +455,10 @@ con `<bos>`), puntuadas por verosimilitud con `tools/quant_bench/logprob_secuenc
 | HQS compacto + importancia | 76,17 % | 76,82 % | 91,8 % |
 | HQS compacto + importancia, embedding HQ52 | 76,22 % | 77,04 % | 91,5 % |
 | HQS compacto, atención y embedding HQ52 | 76,01 % | 76,71 % | 89,0 % |
-| Q4_K_M de Unsloth | 76,28 % | 75,68 % | 86,1 % |
 | original en bf16, sin cuantizar (100 preg.) | 76,00 % | 78,00 % | — |
 
-**Empatan los cinco**, incluido el original sin cuantizar: 0,27 puntos entre el mejor y el peor en
-`acc`, sobre los 5,7 puntos que los separan con el árbitro oficial. Un banco que no distingue bf16
+**Empatan los cuatro**, incluido el original sin cuantizar: 0,22 puntos entre el mejor y el peor en
+`acc`, sobre los 2,8 puntos que separan a los tres cuantizados con el árbitro oficial. Un banco que no distingue bf16
 de 4,7 bits no puede guiar un reparto de bits. Las cifras publicadas de PIQA de terceros tampoco
 sirven de ancla: con este arnés el original da 76 % donde una ficha de Hugging Face daba 86,02 %, y
 el prompt y la normalización mueven eso varios puntos.
@@ -504,41 +486,32 @@ De paso, el campo de identidad demuestra para qué está: el fichero de prueba y
 el día anterior tienen **la misma identidad y distinto sha256**, porque cambió el manifiesto (la
 ruta de calibración, 69 bytes) y no los pesos.
 
-## 17. Qwen3.5 9B: escalones e importancia frente a llama.cpp (2026-12-05)
+## 17. Qwen3.5 9B: escalones e importancia (2026-12-05)
 
 Acierto del token más probable con el prefijo correcto contra transformers en fp32, sobre
 `corpus_tecnico` y `corpus_narrativa` del banco de Héctor (583 y 964 posiciones), sin visión
-en ningún lado. Los GGUF son los de `unsloth/Qwen3.5-9B-GGUF` con llama.cpp `986cb96`. La
-importancia se capturó con `scripts/importancia.py` sobre 8.192 tokens de fichas de modelos,
-código Python y documentación de Hex-core, ajenos a los dos corpus.
+en ningún lado. La importancia se capturó con `scripts/importancia.py` sobre 8.192 tokens de fichas
+de modelos, código Python y documentación de Hex-core, ajenos a los dos corpus.
 
 | variante | tamaño | técnico | narrativa |
 |---|---:|---:|---:|
-| llama IQ4_XS | 5,17 GB | 91,4 % | 91,6 % |
 | `todo=hq44` | 5,33 GB | 91,1 % | 89,1 % |
 | **`todo=hq44` + importancia** | **5,33 GB** | **93,5 %** | **93,5 %** |
-| llama Q4_K_M | 5,68 GB | 91,8 % | 92,6 % |
-| llama Q5_K_M | 6,58 GB | 95,2 % | 94,9 % |
 | `todo=hq8,mlp=hq44,head=hq44` | 6,79 GB | 93,5 % | 93,2 % |
 | **la misma + importancia** | **6,79 GB** | **94,9 %** | **94,3 %** |
-| llama Q6_K | 7,46 GB | 95,9 % | 96,0 % |
 | `todo=hq8,mlp=hq52` | 7,87 GB | 95,7 % | 97,4 % |
 | **la misma + importancia** | **7,87 GB** | **97,4 %** | **97,4 %** |
 | `todo=hq8` | 9,53 GB | 99,0 % | 98,8 % |
 
-- **La importancia es lo que faltaba.** Sin ella el HQ44 se queda 2-3 puntos por debajo de los
-  GGUF de 4 bits (que llevan imatrix); con ella los pasa, sin que McNemar lo haga significativo
-  (p de 0,07 a 0,44), y con 0,35 GB menos que Q4_K_M. Mejora frente a sin importancia: p = 9e-05
-  en narrativa, 0,07 en técnico.
-- Con `mlp=hq44` y la cabeza en HQ44 calibradas se empata con Q5_K_M (p = 0,88 y 0,54).
+- **La importancia es lo que faltaba**: sube el HQ44 de 2 a 4 puntos (p = 9e-05 en narrativa, 0,07
+  en técnico).
 - **El refinado GPTQ dentro de la rejilla** (`qwen35_refine` de Héctor, 8.192 tokens) no movió
   nada (p de 0,8 a 1): elige códigos con las escalas que ya puso el conversor. La importancia,
   que elige las escalas, sí.
 - **HQ52 con importancia** (2026-12-06): el paso de cada grupo de 8 se elige por error
   ponderado, como en HQ44, con el mismo formato. Sube la HQ5 de 95,7 a 97,4 % en técnico
-  (p = 0,021) y la deja igual en narrativa; supera a Q6_K (p = 0,15 y 0,049) y a Q5_K_M
-  (p = 0,019 y 0,0007), y queda 1,5 puntos por debajo de `todo=hq8`.
-- `todo=hq8` es el único sin pérdida y supera a Q6_K (p < 0,001 en los dos corpus).
+  (p = 0,021) y la deja igual en narrativa; queda 1,5 puntos por debajo de `todo=hq8`.
+- `todo=hq8` es el único sin pérdida.
 - Escalones elegidos para el 9B: `todo=hq44` + importancia para 8 GB de VRAM y
   `todo=hq8,mlp=hq52` + importancia para 10-12 GB. Con 8k de contexto ocupan 6,6 y 8,6 GB de
   VRAM medidos en una 4070 Ti; el embedding va en RAM.
@@ -651,11 +624,10 @@ es la del v9.1, `data/hqs_v4/importance-down` (48 × 15.360).
 | variante | receta | tamaño |
 |---|---|---:|
 | compacto | `--compacto --importance …`: atención y embedding HQ8, MLP HQ44 | 8,68 GB |
-| tipo Q4_K_M | además `--attention hq44 --attention-v hq52 --embedding hq52 --mlp-down hq52` | 7,60 GB |
+| atención en 4 bits | además `--attention hq44 --attention-v hq52 --embedding hq52 --mlp-down hq52` | 7,60 GB |
 
-La segunda copia el reparto del Q4_K_M de llama.cpp para este modelo: Q4_K en q, k, o, gate y up, y
-Q6_K en v y down (HQ44 donde va Q4_K, HQ52 donde va Q6_K). `--attention hq44` y `--attention-v`
-son de este día. En Héctor, el compacto carga en 21 s con `--ctx auto` (13.312) en la 4070 Ti y va a
+La segunda baja la atención: HQ44 en q, k, o, gate y up, y HQ52 en v y down. `--attention hq44` y
+`--attention-v` son de este día. En Héctor, el compacto carga en 21 s con `--ctx auto` (13.312) en la 4070 Ti y va a
 42 tok/s.
 
 Acierto del token más probable con el prefijo correcto contra transformers (pesos bf16, cada capa
@@ -666,11 +638,10 @@ en fp32 mientras calcula), en las primeras 1.024 posiciones de `corpus_tecnico`,
 | variante | técnico | narrativa | ficha | código | total |
 |---|---:|---:|---:|---:|---:|
 | compacto | 72,5 % | 61,7 % | 84,0 % | 82,6 % | **75,8 %** |
-| tipo Q4_K_M | 57,7 % | 53,7 % | 70,0 % | 76,0 % | 65,4 % |
+| atención en 4 bits | 57,7 % | 53,7 % | 70,0 % | 76,0 % | 65,4 % |
 
 McNemar, 552 posiciones que solo acierta el compacto frente a 183: p = 7,8e-44, y p < 1e-6 en cada
-texto por separado. **Bajar la atención a 4 bits cuesta 10 puntos**, como en el E4B y el 26B (§16):
-el GGUF ahorra en la atención y en Héctor eso no sale a cuenta.
+texto por separado. **Bajar la atención a 4 bits cuesta 10 puntos**, como en el E4B y el 26B (§16).
 
 Los aciertos son más bajos que en el E4B por dos razones. El modelo «it» está muy indeciso con
 texto suelto: la perplejidad de la propia referencia va de 217 a 726 según el texto. Y **las capas
@@ -691,24 +662,7 @@ error de entrada: el de las primeras capas sale de la MLP en HQ44 y baja a la mi
 La MLP en HQ52 gana al compacto con p = 2,1e-09 (470 posiciones contra 303), sobre todo en
 narrativa, y empata o pierde un poco en ficha y código.
 
-Frente al GGUF Q4_K_M de Unsloth (`unsloth/gemma-4-12b-it-GGUF`, 7,12 GB, con imatrix), corrido
-en llama.cpp `5c28615` con los mismos ids y el mismo árbitro (todas las posiciones de una pasada):
-
-| modelo | tamaño | técnico | narrativa | ficha | código | total | referencia segura |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Unsloth Q4_K_M (llama.cpp) | 7,12 GB | 66,2 % | 69,4 % | 75,8 % | 77,6 % | 73,1 % | 85,2 % |
-| tipo Q4_K_M (Héctor) | 7,60 GB | 57,7 % | 53,7 % | 70,0 % | 76,0 % | 65,4 % | 78,9 % |
-| compacto | 8,68 GB | 72,5 % | 61,7 % | 84,0 % | 82,6 % | 75,8 % | 87,1 % |
-| MLP HQ52 | 9,73 GB | 77,1 % | 79,7 % | 82,7 % | 81,0 % | 80,5 % | 90,2 % |
-
-- El compacto gana al GGUF (p = 0,00049) con 1,56 GB más; la MLP en HQ52, con más margen
-  (p = 2,7e-24). En narrativa el GGUF le gana al compacto.
-- **Con el mismo reparto, el GGUF gana a nuestra copia** (p = 6,2e-22) con 0,5 GB menos. La
-  diferencia está en la calibración: su imatrix cubre todas las matrices y aquí solo hay importancia
-  para los `mlp.down` (la del v9.1). La atención y gate/up en HQ44 van sin calibrar, y en el Qwen3.5
-  9B (§17) la importancia de todas las matrices dio de 2 a 3 puntos.
-
-### Calibrado entero, al tamaño del GGUF
+### Calibrado entero
 
 Importancia de las 328 matrices con `scripts/importancia.py` sobre 8.192 tokens (fichas de Gemma
 4 12B y Qwen3.5 y documentación de Hex-core, ajenos a los cuatro textos de evaluación; cada
@@ -718,15 +672,11 @@ el 12B cabe en 22 GB de RAM.
 
 | variante | receta (con `--compacto --importance`) | tamaño | técnico | narrativa | ficha | código | total |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Unsloth Q4_K_M | (llama.cpp) | 7,12 GB | 66,2 % | 69,4 % | 75,8 % | 77,6 % | 73,1 % |
 | todo HQ44 | `--attention hq44 --embedding hq44` | 7,08 GB | 67,9 % | 62,6 % | 75,7 % | 80,7 % | 72,4 % |
 | **todo HQ44, v en HQ52** | además `--attention-v hq52` | **7,12 GB** | **70,5 %** | **71,5 %** | **76,3 %** | **79,6 %** | **75,1 %** |
 
-- Todo en HQ44 calibrado empata con el GGUF (p = 0,39).
-- Con `attn.v` en HQ52 (0,04 GB más) **le gana con el mismo tamaño**: p = 0,0079, y en los cuatro
-  textos. Con la referencia segura (p > 0,5), 86,5 % frente a 85,2 %. El fichero ocupa 1,7 MB menos
-  que el GGUF.
-- `v` es la matriz que más rinde por bit, como ya sabía el Q4_K_M, que se la sube a Q6_K.
+- Con `attn.v` en HQ52 (0,04 GB más) sube de 72,4 a 75,1 %, y en los cuatro textos.
+- `v` es la matriz que más rinde por bit.
 - En Héctor (4070 Ti) carga en 18 s con `--ctx auto` (96k de contexto) y va a 43-47 tok/s. El
   embedding en HQ44 lo lee el motor desde el 26B.
 - Con `--vision`, 7,22 GB: los mismos tensores de texto y el embebedor de imagen. `--attention fp16` existe para estas
@@ -744,19 +694,16 @@ expertos de esas capas, con la misma importancia por experto que el HQ44; el res
 (`--dense-hq8`, expertos HQ44). Cada capa así suma 35 MB.
 
 Medido como el 12B (§20), contra transformers en 3.549 posiciones de los cuatro textos, con el
-GGUF de Unsloth en llama.cpp `5c28615` (con `GGML_CUDA_FORCE_CUBLAS`: su MMQ de MoE falla con CUDA
-13.1) y el motor por `helios_runtime`:
+motor por `helios_runtime`:
 
 | variante | texto | técnico | narrativa | ficha | código | total |
 |---|---:|---:|---:|---:|---:|---:|
-| Unsloth `UD-Q4_K_M` | 16,95 GB | 70,5 % | 73,9 % | 81,8 % | 85,1 % | 78,9 % |
 | `--dense-hq8` + importancia de expertos | 16,55 GB | 71,4 % | 73,2 % | 79,0 % | 85,0 % | 78,0 % |
 | la misma + GPTQ (`hnf_refine`) | 16,55 GB | 72,1 % | 72,9 % | 83,7 % | 86,2 % | 79,7 % |
 | **`down` HQ52 en 0, 1, 2, 5, 11, 17, 23 y 26-29** | **16,93 GB** | **72,3 %** | **74,5 %** | **82,5 %** | **87,4 %** | **80,2 %** |
 
-- Con el `down` en HQ52 en 11 capas (elegidas como el Q4_K_M de llama.cpp: las primeras, las
-  últimas y una de cada pocas en medio) gana al GGUF con el mismo tamaño en los cuatro textos
-  (p = 0,056 en el total) y a la versión base con claridad (p = 8,2e-05).
+- Con el `down` en HQ52 en 11 capas (las primeras, las últimas y una de cada pocas en medio) gana a
+  la versión base con claridad (p = 8,2e-05).
 - El GPTQ también suma frente a la base (p = 0,004), pero `hnf_refine` solo admite expertos HQ44:
   juntar los dos pide que el refinado se salte las matrices en HQ52.
 - Con la visión (`add-vision`, 1,15 GB en FP16) el fichero ocupa 18,08 GB. Publicado en
@@ -818,9 +765,8 @@ Propiedades de la configuración:
 256 (3,75 bits): `d_scale`, `d_min`, `min_base` en FP16, 2 de relleno, escalas de grupo en 4 bits
 (8 bytes), mínimos en 4 bits (8 bytes) y los 256 valores de 3 bits (3 bytes por cada 8). Peso =
 q · (`d_scale` · s/15) / 7 + `min_base` + `d_min` · m/15. Cada grupo prueba todas las escalas útiles con
-los mínimos posibles. Error L2 en el DiT: 11,2-14,6 % (HQ31: 10,3-12,4 %; `Q3_K` de llama.cpp con
-3,44 bits, 15,4-21,7 %). A ojo, con la modulación en tablas y la LoRA fusionada, las imágenes salen
-como con NF4 de bitsandbytes y con el GGUF `Q3_K_M` de Unsloth; con grupos de 8 no se ven mejor.
+los mínimos posibles. Error L2 en el DiT: 11,2-14,6 % (HQ31: 10,3-12,4 %). Con grupos de 8 las imágenes no se ven
+mejor.
 
 Tokenizer: el checkpoint no trae `tokenizer.json` (transformers lo arma con `vocab.json` y
 `merges.txt`), así que la conversión escribe uno con la parte de Qwen2 (BPE por bytes, la expresión de
