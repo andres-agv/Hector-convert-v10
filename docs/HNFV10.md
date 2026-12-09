@@ -837,24 +837,46 @@ con volcados es `tools/qimage/qimage2512_ref.py` del motor (`--dit-bloques N` pa
 0,17-0,24 % de diferencia en todos los pasos, el redondeo de BF16 (las tablas siguen la tubería en
 BF16 y la referencia calcula en FP32).
 
-## 23. Inkling 2 Mini: texto (2026-12-09)
+## 23. Inkling 2 Mini (2026-12-09)
 
 `hnf10 convert --model Inkling-2-Mini/` lo reconoce por `model_type: inkling2_loop` en `config.json`.
 Licencia Apache 2.0. Lee el checkpoint con sus nombres originales (`model.llm.*`); la referencia de
 nombres es `conversion_mapping.py` de transformers (`inkling2`, `inkling2_text`, `inkling2_loop_text`).
-La torre de visión y el MTP (`mtp.safetensors`) quedan fuera por ahora.
+El MTP (`mtp.safetensors`) queda fuera: el motor no lo usa.
 
-Componentes: 1 texto, 2 tokenizer, 3 configuración, 4 plantilla. Los nombres canónicos están en la
+Componentes: 1 texto, 2 tokenizer, 3 configuración, 4 plantilla, 5 visión (opcional, depende del 1). Los nombres canónicos están en la
 tabla de `src/inkling2.rs`. Lo que no es de una GEMM grande va en FP16, salvo lo que el checkpoint
 trae en FP32 (las consultas del residuo por bloques y de los mensajes, el sesgo del enrutador), que
 se queda en FP32. `token_embedding` y `lm_head` van sin las filas de relleno del vocabulario.
 
 Los expertos vienen en NVFP4 (dos E2M1 por byte, el par en el nibble bajo; una escala E4M3 por 16 y
 un factor por experto `amax / outer_scale_denominator`) en 23 capas y en MXFP8 (E4M3 con una escala
-E8M0 por 32) en la última. Se descuantizan a FP32 y van a FP16 o HQ44: el HNF tiene que ir en todas
-las series RTX, y el NVFP4 solo lo calcula Blackwell. `w13` viene intercalado (fila par gate, impar
-up) y se guarda con todas las gate y luego todas las up. En HQ44, `down` lleva columnas de ceros hasta
-un múltiplo de 256 (`logical_last` dice las de verdad).
+E8M0 por 32) en las cuatro últimas (20-23). `w13` viene intercalado (fila par gate, impar up) y se
+guarda con todas las gate y luego todas las up. Con `experts`:
+
+- `original`: tal cual, sin recuantizar ni rellenar: cada fila, sus códigos y detrás sus escalas, como en
+  el checkpoint. `nvfp4` son 18 B por cada 32 pesos (16 B de códigos E2M1 y dos escalas E4M3) y `mxfp8`
+  33 B (32 B de códigos E4M3 y una escala E8M0); las filas, de un múltiplo de 32 columnas. El
+  factor de cada experto NVFP4 va aparte en FP32: `layerN.moe.expert_factors.gate_up` y `.down`, `[E]`,
+  fuera de `.moe.experts.` para que la caché de expertos del motor no lo tome por uno. El motor los
+  descomprime con aritmética normal (código · escala es exacto en FP16), así que valen en todas las
+  series RTX: los tensor cores FP4 no hacen falta. Con `mxfp8_gate_up=hq52`, el `gate_up` de las capas
+  en MXFP8 se recuantiza a HQ52 y su `down` sigue tal cual.
+- `hq44` o `fp16`: descuantizados a FP32 y recuantizados; en HQ44, `down` lleva columnas de ceros hasta un
+  múltiplo de 256 (`logical_last` dice las de verdad). HQ44 se aparta un 5,9 % de cada experto, y se
+  nota en la fidelidad: KL 0,0098 con el texto forzado, frente a 0,0051 con `original`.
+
+**Visión** (`src/inkling2_vision.rs`): la torre (`model.visual.*`, BF16) va en FP16 en el componente 5.
+q, k y v de cada capa se juntan en `vision.layerN.attn.qkv` (`[3·1024, 1024]`, en ese orden); la tabla de
+nombres está en el fichero. Propiedades: `vision_family = inkling2`, `vision_depth`, `vision_hidden`,
+`vision_heads`, `vision_intermediate`, `vision_patch` (20), `vision_merge` (2), `vision_grid` (32, la
+rejilla de la posición aprendida), `vision_projection`, `vision_out_hidden`, `vision_norm_eps`,
+`vision_rope_theta` y los tokens de la imagen: `image_token_id` (el marcador, uno por cada 2×2
+parches), `image_start_token_id` (`<|content_image|>`) e `image_end_token_id` (`<|end_message|>`).
+
+**Marcas del chat:** no se escriben. El turno de Inkling (`<|message_user|><|content_text|>…<|end_message|>`,
+un token por rol y otro por tipo de contenido, el razonamiento en su propio mensaje y el esfuerzo en un
+`system`) no cabe en el esquema `chat_*` de ChatML; la plantilla, que va entera, es la que lo define.
 
 Propiedades: `text_family = inkling2`, `layer_types` (`s` local, `g` global), `loop_start`, `loop_end`,
 `loop_passes`, `loop_gate_rank`, `attn_res_block`, `sliding_window`, `rel_extent`, `rel_dim`,

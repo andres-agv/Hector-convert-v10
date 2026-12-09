@@ -17,7 +17,7 @@ lleva escrito.
 | FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |
 | Qwen-Image-2.1 («hex-image») | `QwenImage21Pipeline` (diffusers) | generación de imagen: codificador Qwen3-VL, DiT, VAE y torre de visión ([§19](docs/HNFV10.md)) |
 | Qwen-Image-2512 | `QwenImagePipeline` (diffusers) | generación de imagen con la LoRA Lightning fusionada y la modulación en tablas ([§22](docs/HNFV10.md)) |
-| Inkling 2 Mini | `inkling2_loop` | solo texto por ahora; expertos NVFP4/MXFP8 descuantizados a FP16 o HQ44 ([§23](docs/HNFV10.md)) |
+| Inkling 2 Mini | `inkling2_loop` | texto y visión; expertos NVFP4/MXFP8 tal cual (`experts=original`) o recuantizados ([§23](docs/HNFV10.md)) |
 
 Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le
 falta una pieza no se convierte.
@@ -99,11 +99,15 @@ target/release/hnf10 convert --model Qwen-Image-2512/ --out qwen-image-2512.v10.
 ```
 
 Inkling 2 Mini va con sus nombres originales (`model.llm.*`) y sus grupos son `emb`, `head`, `attn` y
-`experts` (`fp16` o `hq44`); los expertos se descuantizan de NVFP4/MXFP8, para que el HNF vaya en todas
-las series RTX:
+`experts` (`fp16`, `hq44` u `original`). Con `original` los expertos van en NVFP4/MXFP8 tal como los
+publica su autor, sin recuantizar; el motor los descomprime sin los tensor cores FP4, así que el HNF va
+en todas las series RTX. Es lo que se publica: recuantizarlos a HQ44 los aparta un 5,9 %.
+`mxfp8_gate_up=hq52` recuantiza solo el `gate_up` de las cuatro capas que vienen en MXFP8 (8,25 bits) a
+HQ52, 0,8 GB menos. La torre de visión va siempre, en FP16:
 
 ```bash
-target/release/hnf10 convert --model Inkling-2-Mini/ --out inkling-2-mini.v10.hnf --escalones todo=hq8,experts=hq44
+target/release/hnf10 convert --model Inkling-2-Mini/ --out inkling-2-mini.v10.hnf \
+    --escalones todo=hq8,experts=original,mxfp8_gate_up=hq52
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,

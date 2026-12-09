@@ -328,6 +328,10 @@ impl Metadata {
             "hq52" => block(184),
             "hq62" => block(264),
             "hq8" => block(272),
+            // Expertos tal como los publica su autor (Inkling 2), por tramos de 32 pesos: 16 B de E2M1 y
+            // 2 escalas E4M3, o 32 B de E4M3 y una escala E8M0.
+            "nvfp4" => (elements % 32 == 0).then(|| elements / 32 * 18),
+            "mxfp8" => (elements % 32 == 0).then(|| elements / 32 * 33),
             "q8_b32" | "iq4nl_b32" => crate::hqs::b32::size(dtype, elements as usize).map(|b| b as u64),
             _ => None,
         }

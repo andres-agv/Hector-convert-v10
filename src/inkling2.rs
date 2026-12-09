@@ -3,8 +3,8 @@
 //! El checkpoint va con sus nombres originales (`model.llm.*`), no con los de transformers. La
 //! referencia es `models/inkling2_loop` de transformers; el renombrado y la descuantización están en
 //! su `conversion_mapping.py` (`inkling2`, `inkling2_text`, `inkling2_loop_text`) y en
-//! `Inkling2LoopDequantizeExperts`. Solo el texto: la torre de visión y el MTP (`mtp.safetensors`)
-//! quedan fuera por ahora.
+//! `Inkling2LoopDequantizeExperts`. La torre de visión va en su propio componente
+//! (`inkling2_vision.rs`); el MTP (`mtp.safetensors`) queda fuera: el motor no lo usa.
 //!
 //! Nombres canónicos (todo bajo `text.`):
 //!
@@ -25,7 +25,8 @@
 //! | `attn_res.attn_queries.{N-1}`, `mlp_queries.N` | `layerN.res.attn_query` (`[H]` o `[3, H]`), `res.mlp_query` | FP32 |
 //! | `controllers.{attn,k,v,mlp}.{down,forget,gain}_weight` | `layerN.msg.{q,k,v,mlp}.{down,forget,gain}.weight` | capas del bucle |
 //! | `mlp.gate.weight`, `mlp.gate.bias` | `moe.router.weight`, `moe.router.bias` (FP32) | |
-//! | `mlp.experts.w13_weight`, `w2_weight` (+ escalas) | `moe.experts.gate_up.weight` `[E, 2I, H]`, `moe.experts.down.weight` `[E, H, I]` | descuantizados |
+//! | `mlp.experts.w13_weight`, `w2_weight` (+ escalas) | `moe.experts.gate_up.weight` `[E, 2I, H]`, `moe.experts.down.weight` `[E, H, I]` | descuantizados, o tal cual con `experts=original` |
+//! | `mlp.experts.w13_weight_amax`… (NVFP4, `experts=original`) | `moe.expert_factors.gate_up`, `.down` `[E]` | FP32, amax / denominador |
 //!
 //! Los expertos vienen en NVFP4 (dos E2M1 por byte, el par en el nibble bajo; una escala E4M3 por
 //! 16; factor por experto `amax / outer_scale_denominator`) o en MXFP8 (E4M3 con una escala E8M0
@@ -66,36 +67,46 @@ pub fn is_inkling2(model: &Path) -> bool {
 /// El escalón de cada grupo de matrices: embedding, cabeza, atención (q, k, v, o y la puerta) y
 /// expertos. Lo demás va en FP16 o FP32.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Levels { pub emb: &'static str, pub head: &'static str, pub attn: &'static str, pub experts: &'static str }
+pub struct Levels {
+    pub emb: &'static str, pub head: &'static str, pub attn: &'static str, pub experts: &'static str,
+    /// Con `experts=original`, el `gate_up` de las capas que vienen en MXFP8 (8,25 bits): tal cual
+    /// (`original`) o recuantizado (`hq52`, 5,75 bits). Su `down` va siempre tal cual.
+    pub mxfp8_gate_up: &'static str,
+}
 
 impl Levels {
-    pub fn fp16() -> Self { Levels { emb: "fp16", head: "fp16", attn: "fp16", experts: "fp16" } }
+    pub fn fp16() -> Self { Levels { emb: "fp16", head: "fp16", attn: "fp16", experts: "fp16", mxfp8_gate_up: "original" } }
 
     /// `grupo=escalón` separados por comas sobre una base en FP16. Grupos: `emb`, `head`, `attn`,
-    /// `experts` y `todo` (los tres primeros). Escalones: `fp16`, `hq8`, `hq52`, `hq44`; los
-    /// expertos, `fp16` o `hq44`, que es lo que lee el MoE del motor.
+    /// `experts`, `mxfp8_gate_up` y `todo` (los tres primeros). Escalones: `fp16`, `hq8`, `hq52`, `hq44`; los
+    /// expertos, `fp16`, `hq44` u `original`: tal como vienen (NVFP4 y MXFP8), sin recuantizar.
     pub fn parse(spec: &str) -> Result<Self> {
         let mut levels = Levels::fp16();
         for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (group, level) = part.split_once('=').with_context(|| format!("«{part}»: se espera grupo=escalón"))?;
             let level = match level {
                 "fp16" => "fp16", "hq8" => "hq8", "hq52" => "hq52", "hq44" => crate::hqs::v4::DTYPE,
-                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52 o hq44)"),
+                "original" if group == "experts" || group == "mxfp8_gate_up" => "original",
+                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52, hq44; los expertos, también original)"),
             };
             match group {
                 "emb" => levels.emb = level, "head" => levels.head = level, "attn" => levels.attn = level,
                 "experts" => levels.experts = level,
+                "mxfp8_gate_up" => levels.mxfp8_gate_up = level,
                 "todo" => levels = Levels { emb: level, head: level, attn: level, ..levels },
                 other => bail!("grupo desconocido: {other} (emb, head, attn, experts o todo)"),
             }
         }
-        ensure!(levels.experts == "fp16" || levels.experts == crate::hqs::v4::DTYPE,
-            "los expertos solo van en fp16 o hq44: el MoE del motor no lee otro escalón");
+        ensure!(levels.mxfp8_gate_up == "original" || levels.experts == "original",
+            "mxfp8_gate_up solo tiene sentido con experts=original");
+        ensure!(["fp16", crate::hqs::v4::DTYPE, "original"].contains(&levels.experts),
+            "los expertos solo van en fp16, hq44 u original: el MoE del motor no lee otro escalón");
         Ok(levels)
     }
 
     pub fn describe(&self) -> String {
-        format!("emb={},head={},attn={},experts={}", self.emb, self.head, self.attn, self.experts)
+        let fp8 = if self.mxfp8_gate_up == "original" { String::new() } else { format!(",mxfp8_gate_up={}", self.mxfp8_gate_up) };
+        format!("emb={},head={},attn={},experts={}{fp8}", self.emb, self.head, self.attn, self.experts)
     }
 }
 
@@ -110,6 +121,8 @@ enum Source {
     Messages(String, String),
     /// Los expertos de una capa: `w13` (true) o `w2`, con sus escalas si las hay.
     Experts(i32, bool),
+    /// El factor FP32 de cada experto NVFP4 (amax / denominador) de `w13` o `w2`.
+    ExpertFactor(i32, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -199,7 +212,7 @@ fn e4m3(b: u8) -> f32 {
     sign * if exp == 0 { mant / 8.0 * 2f32.powi(-6) } else { (1.0 + mant / 8.0) * 2f32.powi(exp - 7) }
 }
 
-fn to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>> {
+pub(crate) fn to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>> {
     Ok(match dtype {
         "F32" => raw.par_chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
         "BF16" => raw.par_chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
@@ -241,6 +254,24 @@ impl<'a> Experts<'a> {
             (false, stored, vec![])
         };
         Ok(Experts { weight, dtype: info.dtype.clone(), scale, factor, experts, rows, cols, nvfp4 })
+    }
+
+    /// El experto `e` tal como viene: cada fila, sus códigos y detrás sus escalas (NVFP4, E2M1 y una
+    /// E4M3 por 16; MXFP8, E4M3 y una E8M0 por 32), sin relleno. Con `w13`, las filas salen de su
+    /// intercalado (gate y luego up). Sin recuantizar: solo se reordena.
+    fn packed(&self, e: usize, w13: bool) -> Result<Vec<u8>> {
+        let scale = self.scale.context("los expertos sin escalas no tienen formato original")?;
+        ensure!(self.cols % 32 == 0, "las filas de los expertos tienen que ser múltiplo de 32 columnas");
+        let (codes_row, scales_row) = if self.nvfp4 { (self.cols / 2, self.cols / 16) } else { (self.cols, self.cols / 32) };
+        let (codes, scales) = (&self.weight[e * self.rows * codes_row..], &scale[e * self.rows * scales_row..]);
+        let mut out = vec![0u8; self.rows * (codes_row + scales_row)];
+        let half = self.rows / 2;
+        out.par_chunks_mut(codes_row + scales_row).enumerate().for_each(|(r, row)| {
+            let from = if !w13 { r } else if r < half { 2 * r } else { 2 * (r - half) + 1 };
+            row[..codes_row].copy_from_slice(&codes[from * codes_row..(from + 1) * codes_row]);
+            row[codes_row..].copy_from_slice(&scales[from * scales_row..(from + 1) * scales_row]);
+        });
+        Ok(out)
     }
 
     fn expert(&self, e: usize) -> Result<Vec<f32>> {
@@ -285,7 +316,12 @@ fn pad_columns(values: Vec<f32>, cols: usize, physical: usize) -> Vec<f32> {
 }
 
 fn stored_bytes(dtype: &str, elements: u64) -> u64 {
-    match dtype { "fp32" => elements * 4, other => crate::qwen35::stored_bytes(other, elements) }
+    match dtype {
+        "fp32" => elements * 4,
+        "nvfp4" => elements / 32 * 18,
+        "mxfp8" => elements / 32 * 33,
+        other => crate::qwen35::stored_bytes(other, elements),
+    }
 }
 
 /// Escribe valores en su dtype; devuelve cuántos no caben exactos en FP16.
@@ -421,25 +457,41 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         }
         push(&mut items, "loop.message_queries".into(), -1, Source::Messages(q, kv), vec![loop_layers, 4, hidden], "fp32");
     }
-    // Los expertos de cada capa.
+    // Los expertos de cada capa. Con `original`, NVFP4 (y su factor por experto, aparte en FP32) o MXFP8
+    // tal como vienen.
     ensure!(expert_layers.iter().copied().eq(0..letters.len() as i32), "faltan los expertos de alguna capa");
+    let mut factors = 0;
     for &layer in &expert_layers {
         for w13 in [true, false] {
             let e = Experts::open(&reader, layer, w13)?;
             let (rows, cols) = if w13 { (2 * inter, hidden) } else { (hidden, inter) };
             ensure!(e.experts == experts && e.rows == rows && e.cols == cols, "capa {layer}: expertos de forma {:?}",
                 (e.experts, e.rows, e.cols));
-            let dtype = o.levels.experts;
-            let physical = if dtype == "fp16" { cols } else { cols.div_ceil(256) * 256 };
-            let canonical = format!("layer{layer}.moe.experts.{}.weight", if w13 { "gate_up" } else { "down" });
+            let dtype = match o.levels.experts {
+                "original" if e.nvfp4 => "nvfp4",
+                "original" if e.scale.is_some() && w13 && o.levels.mxfp8_gate_up != "original" => o.levels.mxfp8_gate_up,
+                "original" if e.scale.is_some() => "mxfp8",
+                "original" => bail!("capa {layer}: los expertos no vienen en NVFP4 ni MXFP8; usa experts=hq44 o fp16"),
+                other => other,
+            };
+            // HQ44 va en superbloques de 256 (relleno a cero); NVFP4 y MXFP8, sin relleno.
+            let physical = if ["fp16", "nvfp4", "mxfp8"].contains(&dtype) { cols } else { cols.div_ceil(256) * 256 };
+            let part = if w13 { "gate_up" } else { "down" };
             let shape = vec![experts, rows, physical];
             let bytes = stored_bytes(dtype, (experts * rows * physical) as u64);
-            items.push(Item { canonical: format!("text.{canonical}"), layer, source: Source::Experts(layer, w13), shape,
-                logical_last: cols, dtype, bytes });
+            items.push(Item { canonical: format!("text.layer{layer}.moe.experts.{part}.weight"), layer,
+                source: Source::Experts(layer, w13), shape, logical_last: cols, dtype, bytes });
+            if dtype == "nvfp4" {
+                // Fuera de `.moe.experts.`: el motor no lo trata como un experto de la caché.
+                items.push(Item { canonical: format!("text.layer{layer}.moe.expert_factors.{part}"), layer,
+                    source: Source::ExpertFactor(layer, w13), shape: vec![experts], logical_last: experts, dtype: "fp32",
+                    bytes: experts as u64 * 4 });
+                factors += 1;
+            }
         }
     }
     items.sort_by(|a, b| (a.layer, &a.canonical).cmp(&(b.layer, &b.canonical)));
-    let expected = expected_tensors(&letters, loop_start..loop_end);
+    let expected = expected_tensors(&letters, loop_start..loop_end) + factors;
     ensure!(items.len() == expected, "{} tensores de texto y se esperaban {expected}", items.len());
     for (i, c) in letters.chars().enumerate() {
         let has = |s: &str| items.iter().any(|t| t.canonical == format!("text.layer{i}.{s}"));
@@ -454,6 +506,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let tokenizer = crate::htf::build_htf(o.model)?;
     ensure!(tokenizer.len() > 64, "falta el tokenizer");
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();
+    let vision_config = &root["vision_config"];
+    let vision = crate::inkling2_vision::plan(&reader, vision_config)?;
     let base_id = crate::base_id::compute(o.model)?;
 
     let mut layout = Vec::with_capacity(items.len());
@@ -499,6 +553,18 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
                     }
                     inexact += write_values(&mut hashing, t.dtype, &values, row, &t.canonical)?;
                 }
+                Source::Experts(layer, w13) if t.dtype == "nvfp4" || t.dtype == "mxfp8" => {
+                    let e = Experts::open(&reader, *layer, *w13)?;
+                    source.update(e.weight);
+                    if let Some(s) = e.scale { source.update(s); }
+                    for x in 0..e.experts { hashing.write_all(&e.packed(x, *w13)?)?; }
+                }
+                Source::ExpertFactor(layer, w13) => {
+                    let e = Experts::open(&reader, *layer, *w13)?;
+                    let bytes: Vec<u8> = e.factor.iter().flat_map(|f| f.to_le_bytes()).collect();
+                    source.update(&bytes);
+                    hashing.write_all(&bytes)?;
+                }
                 Source::Experts(layer, w13) => {
                     let e = Experts::open(&reader, *layer, *w13)?;
                     source.update(e.weight);
@@ -523,6 +589,24 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         Some(bytes) => Some(builder.payload(bytes.len() as u64, 4096, |w| { w.write_all(bytes)?; Ok(()) })?),
         None => None,
     };
+    // La torre de visión, en FP16 y en su componente.
+    let mut vision_layout = Vec::with_capacity(vision.len());
+    let mut vision_end = 0u64;
+    for t in &vision { let at = align_up(vision_end, crate::qwen35::TENSOR_ALIGN); vision_layout.push(at); vision_end = at + t.bytes(); }
+    let mut vision_hashes = Vec::with_capacity(vision.len());
+    let (vision_at, _) = builder.payload(vision_end, 4096, |w| {
+        let mut written = 0u64;
+        for (t, &at) in vision.iter().zip(&vision_layout) {
+            w.write_all(&vec![0u8; (at - written) as usize])?;
+            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
+            let (source, n) = crate::inkling2_vision::write(&mut hashing, &reader, t)?;
+            inexact += n;
+            ensure!(hashing.written == t.bytes(), "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes());
+            vision_hashes.push((hashing.state.digest128().to_le_bytes(), source));
+            written = at + t.bytes();
+        }
+        Ok(())
+    })?;
 
     let mut md = Metadata::default();
     let mut weight_bytes = 0;
@@ -532,7 +616,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             offset: text_at + layout[i], size: t.bytes,
             experts: if t.canonical.contains(".moe.experts.") { u32::try_from(t.shape[0])? } else { 0 }, hash: hashes[i].0,
             source: match &t.source { Source::Plain(n) | Source::Rows(n, _) => n.clone(), Source::Messages(q, _) => q.clone(),
-                Source::Experts(l, w) => format!("model.llm.layers.{l}.mlp.experts.{}_weight", if *w { "w13" } else { "w2" }) },
+                Source::Experts(l, w) => format!("model.llm.layers.{l}.mlp.experts.{}_weight", if *w { "w13" } else { "w2" }),
+                Source::ExpertFactor(l, w) => format!("model.llm.layers.{l}.mlp.experts.{}_weight_amax", if *w { "w13" } else { "w2" }) },
             source_hash: hashes[i].1 });
         weight_bytes += t.bytes;
     }
@@ -546,6 +631,18 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     if let (Some((at, hash)), Some(bytes)) = (tpl, &template) {
         md.components.push(component(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
     }
+    let mut vision_bytes = 0;
+    for (i, t) in vision.iter().enumerate() {
+        md.tensors.push(Tensor { name: t.canonical.clone(), component: 5, layer: t.layer, dtype: "fp16".into(),
+            shape: t.shape.iter().map(|&d| d as u64).collect(), logical_last: *t.shape.last().unwrap() as u64,
+            offset: vision_at + vision_layout[i], size: t.bytes(), experts: 0, hash: vision_hashes[i].0,
+            source: t.sources[0].clone(), source_hash: vision_hashes[i].1 });
+        vision_bytes += t.bytes();
+    }
+    let mut tower = component(5, kind::VISION, false, "visión Inkling 2", vision_at, vision_end, n, vision.len() as u32,
+        vision_bytes, [0; 16]);
+    tower.depends_on = Some(1);
+    md.components.push(tower);
     let real = |key: &str| -> Result<Value> { Ok(Value::Real(text[key].as_f64().with_context(|| format!("falta {key}"))?)) };
     let whole = |v: usize| Value::Int(v as i64);
     let properties = vec![
@@ -563,6 +660,9 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         ("moe_experts", whole(experts)), ("moe_top_k", whole(int("num_experts_per_tok")?)), ("moe_intermediate", whole(inter)),
     ];
     for (key, value) in properties { md.properties.push((3, Property { key: key.into(), value })); }
+    for (key, value) in crate::inkling2_vision::properties(o.model, vision_config)? {
+        md.properties.push((3, Property { key: key.into(), value }));
+    }
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let identity = md.identity();
@@ -571,7 +671,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         calibration: String::new(), touched: vec![], params: vec![
             Property { key: "family".into(), value: Value::Str("inkling2".into()) },
             Property { key: "profile".into(), value: Value::Str(o.levels.describe()) },
-            Property { key: "experts".into(), value: Value::Str("dequantized from NVFP4/MXFP8".into()) },
+            Property { key: "experts".into(), value: Value::Str(if o.levels.experts == "original" {
+                "NVFP4/MXFP8 as published, with a per-expert FP32 factor".into() } else { "dequantized from NVFP4/MXFP8".into() }) },
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
             Property { key: "base_id".into(), value: Value::Str(base_id) },
             Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
@@ -635,6 +736,40 @@ mod tests {
     }
 
     #[test]
+    fn original_experts_are_copied_byte_for_byte() {
+        // NVFP4: 2 expertos de 4 filas (gate/up intercaladas) y 288 columnas (sin relleno).
+        let (rows, cols) = (4usize, 288usize);
+        let codes: Vec<u8> = (0..2 * rows * cols / 2).map(|i| (i % 251) as u8).collect();
+        let scale: Vec<u8> = (0..2 * rows * cols / 16).map(|i| (i % 97) as u8 + 1).collect();
+        let e = Experts { weight: &codes, dtype: "U8".into(), scale: Some(&scale), factor: vec![1.0, 2.0], experts: 2, rows, cols, nvfp4: true };
+        let p = e.packed(1, true).unwrap();
+        let row = cols / 2 + cols / 16;
+        assert_eq!(p.len(), rows * row);
+        // Fila 1 de la salida = segunda gate = fila 2 del original del experto 1.
+        let (c, s) = ((rows + 2) * cols / 2, (rows + 2) * cols / 16);
+        assert_eq!(&p[row..row + cols / 2], &codes[c..c + cols / 2]);
+        assert_eq!(&p[row + cols / 2..2 * row], &scale[s..s + cols / 16]);
+        // Fila 2 de la salida = primera up = fila 1 del original.
+        let c = (rows + 1) * cols / 2;
+        assert_eq!(&p[2 * row..2 * row + cols / 2], &codes[c..c + cols / 2]);
+        // MXFP8, una fila de 288: los códigos y detrás sus 9 escalas.
+        let (rows, cols) = (1usize, 288usize);
+        let codes: Vec<u8> = (0..cols).map(|i| i as u8 | 1).collect();
+        let scale: Vec<u8> = (0..cols / 32).map(|i| 120 + i as u8).collect();
+        let e = Experts { weight: &codes, dtype: "F8_E4M3".into(), scale: Some(&scale), factor: vec![], experts: 1, rows, cols, nvfp4: false };
+        let p = e.packed(0, false).unwrap();
+        assert_eq!(p.len(), 288 + 9);
+        assert_eq!(&p[..288], &codes[..]);
+        assert_eq!(&p[288..], &scale[..]);
+        assert_eq!(stored_bytes("nvfp4", 288), 162);
+        assert_eq!(stored_bytes("mxfp8", 288), 297);
+        assert_eq!(Levels::parse("todo=hq8,experts=original").unwrap().experts, "original");
+        assert!(Levels::parse("todo=original").is_err());
+        assert_eq!(Levels::parse("todo=hq8,experts=original,mxfp8_gate_up=hq52").unwrap().mxfp8_gate_up, "hq52");
+        assert!(Levels::parse("experts=hq44,mxfp8_gate_up=hq52").is_err());
+    }
+
+    #[test]
     fn layer_letters_and_the_count() {
         let text = json!({"num_hidden_layers": 4, "local_layer_ids": [0, 1, 3]});
         assert_eq!(layer_letters(&text).unwrap(), "ssgs");
@@ -642,6 +777,6 @@ mod tests {
         assert_eq!(expected_tensors("ssgs", 1..3), 6 + 21 + 34 + 38 + 22);
         assert!(Levels::parse("experts=hq8").is_err());
         assert_eq!(Levels::parse("todo=hq8,experts=hq44").unwrap(),
-            Levels { emb: "hq8", head: "hq8", attn: "hq8", experts: crate::hqs::v4::DTYPE });
+            Levels { emb: "hq8", head: "hq8", attn: "hq8", experts: crate::hqs::v4::DTYPE, mxfp8_gate_up: "original" });
     }
 }
