@@ -887,3 +887,10 @@ propio antes del primer turno. Se comprueba que la plantilla empiece así.
 
 Propiedades: `layer_types` (todo `a`), `attn_output_gate`, `moe_experts`, `moe_top_k`, `moe_intermediate`,
 `moe_router = sigmoid`, `moe_route_scale` y las marcas del chat.
+
+**Tokenizer**: su `pre_tokenizer` aparta primero los números en grupos de hasta tres cifras (`Split` de
+`\p{N}{1,3}`, Isolated) y luego aplica una regex de tipo GPT con `\p{N}+`, sin normalizador. Va con
+`pre_tokenizer_type` 3 (`digits3_split` en `src/htf/binary.rs`). Los primeros HNF del 2026-12-10 caían en
+el de Qwen (0), que parte los números cifra a cifra: decodificaban igual, pero el modelo recibía los
+números troceados como nunca los vio y en HumanEval leía «fib(8) → 2» donde el enunciado ponía 21. Se
+reconvirtieron; con el tipo 3, los ids son los de transformers en los 170 textos probados.

@@ -152,7 +152,8 @@ impl TextDomainConfigBin {
                 .get("pre_tokenizer")
                 .and_then(|v| v.get("behavior"))
                 .and_then(Value::as_str) == Some("MergedWithPrevious")
-        { 1 } else if o200k_split(config.get("pre_tokenizer")) { 2 } else { 0 };
+        { 1 } else if o200k_split(config.get("pre_tokenizer")) { 2 }
+        else if digits3_split(config.get("pre_tokenizer")) { 3 } else { 0 };
         let decoder_type = if config
             .get("decoder")
             .map(|v| v.to_string().contains('▁'))
@@ -630,8 +631,37 @@ fn o200k_split(pre: Option<&Value>) -> bool {
     text.contains(r"\\p{N}{1,3}") && text.contains(r"\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}")
 }
 
+/// El de MiniCPM5: los números aparte en grupos de hasta tres cifras (`Split` de `\p{N}{1,3}`, Isolated)
+/// y después una regex de tipo GPT con `\p{N}+`. Sin esto caía en el de Qwen (0), que los parte cifra a
+/// cifra: el texto decodificado salía igual, pero el modelo recibía los números troceados como nunca
+/// los vio al entrenarse (en HumanEval leía «fib(8) → 2» donde ponía 21).
+fn digits3_split(pre: Option<&Value>) -> bool {
+    let Some(parts) = pre.and_then(|p| p.get("pretokenizers")).and_then(Value::as_array) else { return false };
+    let regex = |i: usize| parts.get(i).and_then(|p| p.get("pattern")).and_then(|p| p.get("Regex")).and_then(Value::as_str);
+    parts.len() == 3 && regex(0) == Some(r"\p{N}{1,3}")
+        && parts[0].get("behavior").and_then(Value::as_str) == Some("Isolated")
+        && regex(1).map_or(false, |r| r.contains(r"\p{N}+") && r.contains(r"[^\r\n\p{L}\p{N}]?\p{L}+"))
+        && parts[2].get("type").and_then(Value::as_str) == Some("ByteLevel")
+        && parts[2].get("use_regex").and_then(Value::as_bool) == Some(false)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_minicpm5_digit_split_is_told_apart() {
+        let minicpm5 = serde_json::json!({"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": "\\p{N}{1,3}"}, "behavior": "Isolated", "invert": false},
+            {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+             "behavior": "Isolated", "invert": false},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]});
+        assert!(super::digits3_split(Some(&minicpm5)));
+        assert!(!super::o200k_split(Some(&minicpm5)));
+        let qwen = serde_json::json!({"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex":
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}"}}]});
+        assert!(!super::digits3_split(Some(&qwen)));
+        assert!(!super::digits3_split(None));
+    }
 
     #[test]
     fn the_o200k_split_is_told_apart_from_qwen() {
