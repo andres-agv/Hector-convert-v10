@@ -159,7 +159,7 @@ impl Levels {
     }
 
     /// El escalón de un tensor por su nombre canónico (sin el prefijo `text.`).
-    fn of(&self, canonical: &str, shape: &[usize]) -> Result<&'static str> {
+    pub(crate) fn of(&self, canonical: &str, shape: &[usize]) -> Result<&'static str> {
         let part = canonical.rsplit_once('.').map_or(canonical, |(head, _)| head);
         let part = part.split_once('.').filter(|(first, _)| first.starts_with("layer")).map_or(part, |(_, rest)| rest);
         let level = match part {

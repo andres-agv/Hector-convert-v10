@@ -841,3 +841,49 @@ El tokenizer trocea con una regex de tipo o200k (la de GPT-4o: números de 1 a 3
 minúsculas por separado y las marcas `\p{M}` dentro de la palabra) y sin normalizador. El HTF lo dice
 con `pre_tokenizer_type` 2, que se pone cuando el `pre_tokenizer` de `tokenizer.json` trae esa regex;
 el motor la tiene escrita aparte de la de Qwen y no aplica NFC con ella.
+
+## 24. MiniCPM5 MoE (2026-12-10)
+
+`hnf10 convert --model MiniCPM5-15B-A2.5B/` lo reconoce por `model_type: minicpm5_moe` en `config.json`.
+Licencia Apache 2.0. Solo texto: openbmb no publica visión sobre este modelo. La referencia es
+`models/minicpm5_moe` de transformers; su `conversion_mapping.py` renombra `q_proj` a `q_gate_proj` y
+junta los expertos como en qwen2_moe.
+
+Componentes: 1 texto, 2 tokenizer, 3 configuración, 4 plantilla. El motor lo lleva por el camino
+general (`arch: qwen2`), con todas las capas de atención. Es un transformer de los de siempre con tres
+piezas que el motor ya conoce de otros modelos:
+
+- **Atención con puerta de salida**, como la de Qwen3.5: `q_proj` tiene `2·H·D` filas y, por cabeza,
+  la consulta y luego la puerta. No lleva normas de q ni de k. RoPE entero, `rope_theta` 5e6.
+- **MoE con experto compartido**, como el de Qwen, pero el compartido entra sin puerta y es más estrecho
+  (512) que la MLP densa de las primeras `first_k_dense_replace` capas (8192), que no llevan MoE.
+- **Enrutador sigmoide**, el de Inkling 2: σ(logit) + `e_score_correction_bias` elige los k expertos; sus
+  pesos son las σ elegidas, normalizadas y por `routed_scaling_factor` (3,66). El sesgo va en FP32. Se
+  para si el checkpoint pide enrutado por grupos (`n_group` > 1), que el motor no hace.
+
+| checkpoint (`model.`) | canónico | |
+|---|---|---|
+| `layers.N.input_layernorm`, `post_attention_layernorm` | `layerN.ln_attn_in`, `ln_attn_out` | RMSNorm con el peso tal cual |
+| `self_attn.q_proj` (o `q_gate_proj`), `k_proj`, `v_proj`, `o_proj` | `attn.q_proj`, `k_proj`, `v_proj`, `o_proj` | |
+| `mlp.gate_proj`… (densas), `mlp.shared_experts.*_proj` | `mlp.gate`, `mlp.up`, `mlp.down` | |
+| `mlp.gate.weight`, `mlp.gate.e_score_correction_bias` | `moe.router.weight`, `moe.router.bias` (FP32) | |
+| `mlp.experts.E.gate_proj`, `up_proj` | `moe.experts.gate_up.weight` `[E, 2I, ancho]` | por experto, gate y luego up |
+| `mlp.experts.E.down_proj` | `moe.experts.down.weight` `[E, ancho, I]` | |
+
+Los expertos vienen sueltos (`mlp.experts.E.gate_proj.weight`…) y se juntan por filas al escribir; también
+se aceptan ya juntos (`experts.gate_up_proj`, como guarda transformers). Cada trozo son filas enteras, así
+que cuantizarlo por separado da lo mismo que el tensor entero.
+
+**Escalones** por grupos, como Qwen3.5 (§17): `emb`, `head`, `attn`, `mlp` (la MLP densa y el compartido),
+`mlp_down`, `experts` (`fp16` o `hq44`) y `todo`; `--experts-down-hq52` sube el `down` de los expertos de las
+capas que se digan. **Importancia**: con `--importance`, cada matriz que va en HQ44, HQ52 o `hq31_g16` lleva
+la suya, `<dir>/<nombre en el checkpoint>.f32`; la de los expertos va por experto con los nombres de
+transformers, `model.layers.N.mlp.experts.gate_up_proj.f32` `[E, ancho]` y `…down_proj.f32` `[E, I]`. La
+escribe `tools/minicpm5/minicpm5_importancia.py` del motor.
+
+**Marcas del chat**: ChatML con las de Qwen3.5 (`chat_turn_open`…, `<think>\n` y `<think>\n\n</think>\n\n`), y
+`chat_begin = <s>`: la plantilla empieza la conversación con `bos_token`, y el motor lo escribe en su formato
+propio antes del primer turno. Se comprueba que la plantilla empiece así.
+
+Propiedades: `layer_types` (todo `a`), `attn_output_gate`, `moe_experts`, `moe_top_k`, `moe_intermediate`,
+`moe_router = sigmoid`, `moe_route_scale` y las marcas del chat.

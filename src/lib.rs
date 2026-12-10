@@ -14,6 +14,7 @@ pub mod vision;
 pub mod chat;
 pub mod gemma4_dense;
 pub mod qwen35;
+pub mod minicpm5;
 pub mod flux2;
 pub mod qimage21;
 pub mod qimage2512;

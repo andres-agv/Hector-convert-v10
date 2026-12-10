@@ -220,6 +220,22 @@ fn main() -> Result<()> {
                 println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 return Ok(());
             }
+            if helios_convert_v10::minicpm5::is_minicpm5(&model) {
+                // MiniCPM5 MoE: escalones por --escalones (emb, head, attn, mlp, mlp_down, experts), como Qwen3.5.
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
+                    && attention_v.is_none() && mlp.is_none() && mlp_down.is_none() && like.is_none(),
+                    "MiniCPM5 elige formato con --escalones y no tiene visión");
+                let down_hq52 = parse_layers(experts_down_hq52.as_deref().unwrap_or(""))?;
+                let levels = match &escalones {
+                    Some(spec) => helios_convert_v10::qwen35::Levels::parse(spec)?,
+                    None => helios_convert_v10::qwen35::Levels::fp16(),
+                };
+                let identity = helios_convert_v10::minicpm5::convert(&helios_convert_v10::minicpm5::Options {
+                    model: &model, out: &out, commit: &commit, levels, importance: importance.as_deref(),
+                    experts_down_hq52: &down_hq52 })?;
+                println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                return Ok(());
+            }
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.

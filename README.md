@@ -18,6 +18,7 @@ lleva escrito.
 | Qwen-Image-2.1 («hex-image») | `QwenImage21Pipeline` (diffusers) | generación de imagen: codificador Qwen3-VL, DiT, VAE y torre de visión ([§19](docs/HNFV10.md)) |
 | Qwen-Image-2512 | `QwenImagePipeline` (diffusers) | generación de imagen con la LoRA Lightning fusionada y la modulación en tablas ([§22](docs/HNFV10.md)) |
 | Inkling 2 Mini | `inkling2_loop` | texto y visión; expertos NVFP4/MXFP8 tal cual (`experts=original`) o recuantizados ([§23](docs/HNFV10.md)) |
+| MiniCPM5 MoE | `minicpm5_moe` | texto; los expertos sueltos del checkpoint se juntan, importancia por experto ([§24](docs/HNFV10.md)) |
 
 Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le
 falta una pieza no se convierte.
@@ -108,6 +109,16 @@ HQ52, 0,8 GB menos. La torre de visión va siempre, en FP16:
 ```bash
 target/release/hnf10 convert --model Inkling-2-Mini/ --out inkling-2-mini.v10.hnf \
     --escalones todo=hq8,experts=original,mxfp8_gate_up=hq52
+```
+
+MiniCPM5 MoE (`openbmb/MiniCPM5-15B-A2.5B`) elige escalón por grupos como Qwen3.5 (`emb`, `head`, `attn`,
+`mlp`, `mlp_down`, `experts`), con `--importance` y `--experts-down-hq52`. La importancia, con la de cada
+experto por separado, la saca `tools/minicpm5/minicpm5_importancia.py` del motor (capa a capa: el modelo
+en BF16 no cabe en 30 GB de RAM):
+
+```bash
+target/release/hnf10 convert --model MiniCPM5-15B-A2.5B/ --out minicpm5-15b-a2.5b.v10.hnf \
+    --escalones todo=hq44,head=hq8,experts=hq44 --importance importancia/
 ```
 
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
