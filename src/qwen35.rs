@@ -116,7 +116,8 @@ impl Levels {
 
     /// `grupo=escalón` separados por comas, sobre una base en FP16. Grupos: `emb`, `head`,
     /// `attn`, `lin`, `mlp`, `mlp_down` (solo `mlp.down`, pisa a `mlp`), `experts`, `ple` y `todo`.
-    /// Escalones: `fp16`, `hq8`, `hq52`, `hq44` y `hq31_g16` (3 bits, para tarjetas de 6 GB). Los expertos solo admiten `fp16` o `hq44`, que es lo que lee el MoE del motor.
+    /// Escalones: `fp16`, `hq8`, `hq52`, `hq44` y `hq31_g16` (3 bits, para tarjetas de 6 GB). Los expertos admiten `fp16`, `hq44` o `hq31_g16`, que es lo que lee el MoE del motor
+    /// (`hq31_g16` desde el 2026-12-12).
     /// La tabla de n-gramas (`ple`, Qwen4) va aparte: `fp16`, `q8` o `iq4nl`, por bloques de
     /// 32 para que cada fila se lea sola; `todo` no la toca.
     pub fn parse(spec: &str) -> Result<Self> {
@@ -147,8 +148,8 @@ impl Levels {
                 other => bail!("grupo desconocido: {other} (emb, head, attn, lin, mlp, mlp_down, experts, ple o todo)"),
             }
         }
-        ensure!(levels.experts == "fp16" || levels.experts == crate::hqs::v4::DTYPE,
-            "los expertos solo van en fp16 o hq44: el MoE del motor no lee otro escalón");
+        ensure!(levels.experts == "fp16" || levels.experts == crate::hqs::v4::DTYPE || levels.experts == crate::hqs::g16::DTYPE,
+            "los expertos van en fp16, hq44 o hq31_g16: el MoE del motor no lee otro escalón");
         Ok(levels)
     }
 
@@ -930,9 +931,10 @@ mod tests {
             assert_eq!(of(name, &[16, 1024]), "fp16", "{name}");
         }
         assert_eq!(Levels::parse("").unwrap(), Levels::fp16());
-        // «todo» no arrastra a los expertos: solo admiten fp16 o hq44.
+        // «todo» no arrastra a los expertos: solo admiten fp16, hq44 o hq31_g16.
         assert_eq!(Levels::parse("todo=hq8").unwrap().experts, "fp16");
-        assert!(Levels::parse("experts=hq8").is_err());
+        assert!(Levels::parse("experts=hq8").is_err() && Levels::parse("experts=hq52").is_err());
+        assert_eq!(Levels::parse("experts=hq31_g16").unwrap().experts, crate::hqs::g16::DTYPE);
         assert!(Levels::parse("mlp=q4").is_err() && Levels::parse("cosa=hq8").is_err());
         assert!(levels.of("layer0.mlp.down.weight", &[1024, 1000]).is_err());
     }

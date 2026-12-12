@@ -875,11 +875,18 @@ se aceptan ya juntos (`experts.gate_up_proj`, como guarda transformers). Cada tr
 que cuantizarlo por separado da lo mismo que el tensor entero.
 
 **Escalones** por grupos, como Qwen3.5 (§17): `emb`, `head`, `attn`, `mlp` (la MLP densa y el compartido),
-`mlp_down`, `experts` (`fp16` o `hq44`) y `todo`; `--experts-down-hq52` sube el `down` de los expertos de las
+`mlp_down`, `experts` (`fp16`, `hq44` o, desde el 2026-12-12, `hq31_g16`) y `todo`; `--experts-down-hq52` sube el `down` de los expertos de las
 capas que se digan. **Importancia**: con `--importance`, cada matriz que va en HQ44, HQ52 o `hq31_g16` lleva
 la suya, `<dir>/<nombre en el checkpoint>.f32`; la de los expertos va por experto con los nombres de
 transformers, `model.layers.N.mlp.experts.gate_up_proj.f32` `[E, ancho]` y `…down_proj.f32` `[E, I]`. La
 escribe `tools/minicpm5/minicpm5_importancia.py` del motor.
+
+**Expertos en 3 bits** (2026-12-12): `--escalones todo=hq44,attn=hq52,head=hq52,experts=hq31_g16` con la importancia
+de siempre da 7,35 GB (13 min), lo bastante para que el modelo quepa entero en una tarjeta de 8 GB. Con el texto
+forzado frente a transformers en FP32 elige el mismo token en el 85,2 % (técnico) y el 83,1 % (narrativa), KL
+0,119 y 0,149: 6 puntos menos que la receta en HQ44 (91,0/89,3 %, KL 0,058/0,071). En tareas no se nota: HumanEval
+93,9 % sin razonar y 95,7 % razonando (HQ44: 92,7 y 96,3 %) y el mismo resultado en el banco de herramientas del motor. Lo lee el motor desde
+el commit que añade `launch_gemv_hq31_g16_indexed`.
 
 **Marcas del chat**: ChatML con las de Qwen3.5 (`chat_turn_open`…, `<think>\n` y `<think>\n\n</think>\n\n`), y
 `chat_begin = <s>`: la plantilla empieza la conversación con `bos_token`, y el motor lo escribe en su formato
