@@ -29,11 +29,10 @@
 //! `experts`); `mlp` es la MLP densa y el experto compartido. Con importancia, la de los expertos va
 //! por experto en `<dir>/model.layers.N.mlp.experts.gate_up_proj.f32` y `…down_proj.f32` (los
 //! nombres de transformers), `[E, columnas]`.
-use crate::file::{open, verify_tensors, Builder};
-use crate::format::align_up;
+use crate::file::{reopen_verified, Builder};
 use crate::hints::binary::build_execution_hints_binary;
-use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
-use crate::qwen35::{emit, stored_bytes, Change, Hashing, Levels, Planned, TENSOR_ALIGN};
+use crate::metadata::{kind, Component, Metadata, Property, Step, Tensor, Value};
+use crate::qwen35::{emit, stored_bytes, Change, Levels, Planned};
 use crate::SafetensorReader;
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -274,31 +273,17 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();
     let base_id = crate::base_id::compute(o.model)?;
 
-    let mut layout = Vec::with_capacity(items.len());
-    let mut end = 0u64;
-    for t in &items { let at = align_up(end, TENSOR_ALIGN); layout.push(at); end = at + t.planned.bytes; }
-    let text_size = end;
-    let mut hashes = Vec::with_capacity(items.len());
     let mut inexact = 0u64;
     let mut builder = Builder::create(o.out)?;
-    let (text_at, _) = builder.payload(text_size, 4096, |w| {
-        let mut written = 0u64;
-        for (item, &at) in items.iter().zip(&layout) {
-            w.write_all(&vec![0u8; (at - written) as usize])?;
-            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            let (n, source_hash) = write_tensor(&mut hashing, &reader, item, &importance_for(o.importance, &item.planned)?)?;
-            inexact += n;
-            let t = &item.planned;
-            ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
-            hashes.push((hashing.state.digest128().to_le_bytes(), source_hash));
-            written = at + t.bytes;
-        }
-        Ok(())
+    let (text_at, text_size, layout, hashes) = builder.tensors(&items, |item| (item.planned.canonical.as_str(), item.planned.bytes), |_, item, hashing| {
+        let (n, source_hash) = write_tensor(hashing, &reader, item, &importance_for(o.importance, &item.planned)?)?;
+        inexact += n;
+        Ok(source_hash)
     })?;
-    let (tok_at, tok_hash) = builder.payload(tokenizer.len() as u64, 4096, |w| { w.write_all(&tokenizer)?; Ok(()) })?;
-    let (cfg_at, cfg_hash) = builder.payload(config.len() as u64, 4096, |w| { w.write_all(&config)?; Ok(()) })?;
+    let (tok_at, tok_hash) = builder.resource(&tokenizer)?;
+    let (cfg_at, cfg_hash) = builder.resource(&config)?;
     let tpl = match &template {
-        Some(bytes) => Some(builder.payload(bytes.len() as u64, 4096, |w| { w.write_all(bytes)?; Ok(()) })?),
+        Some(bytes) => Some(builder.resource(bytes)?),
         None => None,
     };
 
@@ -314,14 +299,11 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         weight_bytes += t.bytes;
     }
     let n = md.tensors.len() as u32;
-    let component = |id, kind, required, name: &str, offset, size, first, count, weight, hash| Component {
-        id, kind, required, name: name.into(), payload_offset: offset, payload_size: size, alignment: 4096, weight_bytes: weight,
-        memory: None, first_tensor: first, tensor_count: count, depends_on: None, composite: [0; 16], bytes_hash: hash };
-    md.components.push(component(1, kind::TEXT, true, "texto", text_at, text_size, 0, n, weight_bytes, [0; 16]));
-    md.components.push(component(2, kind::TOKENIZER, true, "tokenizer HTF3", tok_at, tokenizer.len() as u64, n, 0, 0, tok_hash));
-    md.components.push(component(3, kind::CONFIG, true, "configuración TNIH", cfg_at, config.len() as u64, n, 0, 0, cfg_hash));
+    md.components.push(Component::new(1, kind::TEXT, true, "texto", text_at, text_size, 0, n, weight_bytes, [0; 16]));
+    md.components.push(Component::new(2, kind::TOKENIZER, true, "tokenizer HTF3", tok_at, tokenizer.len() as u64, n, 0, 0, tok_hash));
+    md.components.push(Component::new(3, kind::CONFIG, true, "configuración TNIH", cfg_at, config.len() as u64, n, 0, 0, cfg_hash));
     if let (Some((at, hash)), Some(bytes)) = (tpl, &template) {
-        md.components.push(component(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
+        md.components.push(Component::new(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
     }
     let integer = |key: &str| -> Result<Value> { Ok(Value::Int(c[key].as_i64().with_context(|| format!("falta {key}"))?)) };
     let mut properties = vec![
@@ -348,9 +330,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let identity = md.identity();
-    md.provenance.push(Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
-        version: env!("CARGO_PKG_VERSION").into(), commit: o.commit.into(), input: [0; 16], output: identity,
-        calibration: String::new(), touched: vec![], params: vec![
+    md.provenance.push(Step::convert(o.commit, identity, vec![
             Property { key: "family".into(), value: Value::Str("minicpm5_moe".into()) },
             Property { key: "profile".into(), value: Value::Str(o.levels.describe()) },
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
@@ -360,13 +340,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
                 Some(d) => d.display().to_string(), None => "none".into() }) },
             Property { key: "experts_down_hq52".into(), value: Value::Str(
                 o.experts_down_hq52.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")) },
-        ] });
+        ]));
     builder.finish(md)?;
 
-    let opened = open(o.out)?;
-    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
-    let bad = verify_tensors(o.out, &opened.metadata)?;
-    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    reopen_verified(o.out, identity)?;
     Ok(identity)
 }
 

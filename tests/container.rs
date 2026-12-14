@@ -279,3 +279,35 @@ fn range_hasher_matches_one_shot_across_chunks() {
     assert!(hasher.hash(&file, 10, bytes.len() as u64).is_err(), "leer pasado el final es un error");
     let _ = std::fs::remove_file(&path);
 }
+
+/// `Builder::tensors` deja los mismos bytes y los mismos hashes que la disposición hecha a mano:
+/// cada tensor en un múltiplo de 4 KiB, ceros entre medias y el payload alineado a 4 KiB.
+#[test]
+fn tensors_payload_is_the_hand_made_layout() {
+    use helios_convert_v10::format::xxh3_128;
+    use std::io::Write;
+    let path = temp("tensores");
+    let items: Vec<(String, Vec<u8>)> = [1000usize, 4096, 0, 5000, 7].iter().enumerate()
+        .map(|(i, &n)| (format!("t{i}"), (0..n).map(|k| (k * 31 + i) as u8).collect())).collect();
+    let mut b = Builder::create(&path).unwrap();
+    let (before, _) = b.resource(b"algo antes").unwrap();
+    let mut seen = Vec::new();
+    let (at, size, layout, hashes) = b.tensors(&items, |t| (t.0.as_str(), t.1.len() as u64), |i, t, w| {
+        seen.push(i);
+        w.write_all(&t.1)?;
+        Ok(t.0.len())
+    }).unwrap();
+    let (after, _) = b.resource(b"algo despues").unwrap();
+    assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    assert_eq!(layout, vec![0, 4096, 8192, 8192, 16384]);
+    assert_eq!((size, at % 4096, before < at, after), (16384 + 7, 0, true, (at + size + 4095) / 4096 * 4096));
+    let bytes = std::fs::read(&path).unwrap();
+    let mut expected = vec![0u8; size as usize];
+    for (t, &o) in items.iter().zip(&layout) { expected[o as usize..o as usize + t.1.len()].copy_from_slice(&t.1); }
+    assert_eq!(&bytes[at as usize..(at + size) as usize], &expected[..]);
+    for (t, h) in items.iter().zip(&hashes) { assert_eq!(*h, (xxh3_128(&t.1), 2)); }
+    // Escribir un byte de menos de lo previsto es un error, con el nombre del tensor.
+    let short = b.tensors(&items[..1], |t| (t.0.as_str(), t.1.len() as u64 + 1), |_, t, w| { w.write_all(&t.1)?; Ok(()) });
+    assert!(short.err().unwrap().to_string().contains("t0: 1000 bytes escritos, 1001 previstos"));
+    let _ = std::fs::remove_file(&path);
+}

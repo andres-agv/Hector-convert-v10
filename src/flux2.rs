@@ -37,11 +37,10 @@
 //!
 //! Lo que el motor necesita y no está en los tensores va en propiedades (`image_family`, `dit_*`,
 //! `vae_*`, `image_*`, `text_hidden_layers`, `text_max_tokens`), ver docs/HNFV10.md §10.
-use crate::file::{open, verify_tensors, Builder};
-use crate::format::align_up;
+use crate::file::{reopen_verified, Builder, Tensors};
 use crate::hints::binary::build_execution_hints_binary;
-use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
-use crate::qwen35::{emit, stored_bytes, Change, Hashing, Planned, TENSOR_ALIGN};
+use crate::metadata::{kind, Component, Metadata, Property, Step, Tensor, Value};
+use crate::qwen35::{emit, stored_bytes, Change, Planned};
 use crate::SafetensorReader;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
@@ -196,26 +195,14 @@ pub fn expected_dit(doubles: usize, singles: usize) -> usize { 9 + 16 * doubles 
 /// Un payload con los tensores de `plan` en orden. Devuelve dónde empieza, su tamaño, el offset
 /// de cada tensor dentro de él y los hashes (del tensor escrito y del de origen).
 fn write_payload(builder: &mut Builder, plan: &[Planned], reader: &SafetensorReader, inexact: &mut u64)
-    -> Result<(u64, u64, Vec<u64>, Vec<([u8; 16], u64)>)> {
-    let mut layout = Vec::with_capacity(plan.len());
-    let mut end = 0u64;
-    for t in plan { let at = align_up(end, TENSOR_ALIGN); layout.push(at); end = at + t.bytes; }
-    let mut hashes = Vec::with_capacity(plan.len());
-    let (at, _) = builder.payload(end, 4096, |w| {
-        let mut written = 0u64;
-        for (t, &at) in plan.iter().zip(&layout) {
-            w.write_all(&vec![0u8; (at - written) as usize])?;
-            let info = reader.tensor_info(&t.source).unwrap();
-            let raw = reader.read_raw(&t.source)?;
-            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            *inexact += emit(&mut hashing, t, raw, &info.dtype, &[])?;
-            ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
-            hashes.push((hashing.state.digest128().to_le_bytes(), xxhash_rust::xxh3::xxh3_64(raw)));
-            written = at + t.bytes;
-        }
-        Ok(())
+    -> Result<Tensors<u64>> {
+    let written = builder.tensors(plan, |t| (t.canonical.as_str(), t.bytes), |_, t, hashing| {
+        let info = reader.tensor_info(&t.source).unwrap();
+        let raw = reader.read_raw(&t.source)?;
+        *inexact += emit(hashing, t, raw, &info.dtype, &[])?;
+        Ok(xxhash_rust::xxh3::xxh3_64(raw))
     })?;
-    Ok((at, end, layout, hashes))
+    Ok(written)
 }
 
 fn planned(canonical: String, source: &str, layer: i32, shape: Vec<usize>, dtype: &'static str) -> Planned {
@@ -363,10 +350,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let mut inexact = 0u64;
     let mut builder = Builder::create(o.out)?;
     let text_payload = write_payload(&mut builder, &text_plan, &text_reader, &mut inexact)?;
-    let (tok_at, tok_hash) = builder.payload(tokenizer.len() as u64, 4096, |w| { w.write_all(&tokenizer)?; Ok(()) })?;
-    let (cfg_at, cfg_hash) = builder.payload(config.len() as u64, 4096, |w| { w.write_all(&config)?; Ok(()) })?;
+    let (tok_at, tok_hash) = builder.resource(&tokenizer)?;
+    let (cfg_at, cfg_hash) = builder.resource(&config)?;
     let tpl = match &template {
-        Some(bytes) => Some(builder.payload(bytes.len() as u64, 4096, |w| { w.write_all(bytes)?; Ok(()) })?),
+        Some(bytes) => Some(builder.resource(bytes)?),
         None => None,
     };
     let dit_payload = write_payload(&mut builder, &dit_plan, &dit_reader, &mut inexact)?;
@@ -374,7 +361,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
 
     let mut md = Metadata::default();
     let add = |md: &mut Metadata, id: u32, kind: u32, name: &str, depends_on: Option<u32>, plan: &[Planned],
-                   (at, size, layout, hashes): &(u64, u64, Vec<u64>, Vec<([u8; 16], u64)>)| {
+                   (at, size, layout, hashes): &Tensors<u64>| {
         let first = md.tensors.len() as u32;
         for (i, t) in plan.iter().enumerate() {
             md.tensors.push(Tensor { name: t.canonical.clone(), component: id, layer: t.layer, dtype: t.dtype.into(),
@@ -459,22 +446,17 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let identity = md.identity();
-    md.provenance.push(Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
-        version: env!("CARGO_PKG_VERSION").into(), commit: o.commit.into(), input: [0; 16], output: identity,
-        calibration: String::new(), touched: vec![], params: vec![
+    md.provenance.push(Step::convert(o.commit, identity, vec![
             Property { key: "family".into(), value: Value::Str("flux2_klein".into()) },
             Property { key: "profile".into(), value: Value::Str(o.levels.describe()) },
             Property { key: "text_layers_kept".into(), value: Value::Int(keep as i64) },
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
             Property { key: "base_id".into(), value: Value::Str(base_id) },
             Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
-        ] });
+        ]));
     builder.finish(md)?;
 
-    let opened = open(o.out)?;
-    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
-    let bad = verify_tensors(o.out, &opened.metadata)?;
-    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    reopen_verified(o.out, identity)?;
     Ok(identity)
 }
 

@@ -114,6 +114,27 @@ pub struct Step {
     pub params: Vec<Property>,
 }
 
+impl Component {
+    /// Un componente alineado a 4 KiB, sin fórmula de memoria ni dependencias; el compuesto lo
+    /// calcula quien cierra los metadatos.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(id: u32, kind: u32, required: bool, name: &str, offset: u64, size: u64, first: u32, count: u32,
+               weight: u64, hash: [u8; 16]) -> Self {
+        Component { id, kind, required, name: name.into(), payload_offset: offset, payload_size: size, alignment: 4096,
+            weight_bytes: weight, memory: None, first_tensor: first, tensor_count: count, depends_on: None,
+            composite: [0; 16], bytes_hash: hash }
+    }
+}
+
+impl Step {
+    /// El paso de una conversión de `hnf10 convert`, ya completa, que deja la identidad `output`.
+    pub fn convert(commit: &str, output: [u8; 16], params: Vec<Property>) -> Self {
+        Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
+            version: env!("CARGO_PKG_VERSION").into(), commit: commit.into(), input: [0; 16], output,
+            calibration: String::new(), touched: vec![], params }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metadata {
     pub components: Vec<Component>,

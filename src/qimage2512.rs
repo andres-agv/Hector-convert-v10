@@ -25,11 +25,10 @@
 //!
 //! Lo que el motor necesita y no está en los tensores va en propiedades (`image_family` =
 //! `qimage2512`), ver docs/HNFV10.md §22.
-use crate::file::{open, verify_tensors, Builder};
-use crate::format::align_up;
+use crate::file::{reopen_verified, Builder, Tensors};
 use crate::hints::binary::build_execution_hints_binary;
-use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
-use crate::qwen35::{emit, source_f32, stored_bytes, Change, Hashing, Planned, TENSOR_ALIGN};
+use crate::metadata::{kind, Component, Metadata, Property, Step, Tensor, Value};
+use crate::qwen35::{emit, source_f32, stored_bytes, Change, Planned};
 use crate::SafetensorReader;
 use anyhow::{bail, ensure, Context, Result};
 use half::{bf16, f16};
@@ -299,51 +298,40 @@ fn fused(reader: &SafetensorReader, lora: &SafetensorReader, source: &str) -> Re
     Ok(w)
 }
 
-type Payload = (u64, u64, Vec<u64>, Vec<([u8; 16], u64)>);
+type Payload = Tensors<u64>;
 
 fn write_payload(builder: &mut Builder, plan: &[Planned], origins: &[Origin], reader: &SafetensorReader,
                  lora: Option<&SafetensorReader>, inexact: &mut u64) -> Result<Payload> {
-    let mut layout = Vec::with_capacity(plan.len());
-    let mut end = 0u64;
-    for t in plan { let at = align_up(end, TENSOR_ALIGN); layout.push(at); end = at + t.bytes; }
-    let mut hashes = Vec::with_capacity(plan.len());
-    let (at, _) = builder.payload(end, 4096, |w| {
-        let mut written = 0u64;
-        for ((t, &at), origin) in plan.iter().zip(&layout).zip(origins) {
-            w.write_all(&vec![0u8; (at - written) as usize])?;
-            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            let source_hash = match origin {
-                Origin::Source => {
-                    let raw = reader.read_raw(&t.source)?;
-                    let dtype = reader.tensor_info(&t.source).unwrap().dtype.clone();
-                    *inexact += emit(&mut hashing, t, raw, &dtype, &[])?;
-                    xxhash_rust::xxh3::xxh3_64(raw)
-                }
-                Origin::Fused => {
-                    let values = fused(reader, lora.context("falta la LoRA")?, &t.source)?;
-                    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    emit(&mut hashing, t, &raw, "F32", &[])?;
-                    xxhash_rust::xxh3::xxh3_64(reader.read_raw(&t.source)?)
-                }
-                Origin::LastFrame => {
-                    let raw = reader.read_raw(&t.source)?;
-                    let info = reader.tensor_info(&t.source).unwrap();
-                    let width = if info.dtype == "F32" { 4 } else { 2 };
-                    *inexact += emit(&mut hashing, t, &last_frame(raw, &info.shape, width), &info.dtype, &[])?;
-                    xxhash_rust::xxh3::xxh3_64(raw)
-                }
-                Origin::Table(bytes) => {
-                    emit(&mut hashing, t, bytes, "F16", &[])?;
-                    xxhash_rust::xxh3::xxh3_64(bytes)
-                }
-            };
-            ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
-            hashes.push((hashing.state.digest128().to_le_bytes(), source_hash));
-            written = at + t.bytes;
-        }
-        Ok(())
+    let written = builder.tensors(plan, |t| (t.canonical.as_str(), t.bytes), |i, t, hashing| {
+        let origin = &origins[i];
+        let source_hash = match origin {
+            Origin::Source => {
+                let raw = reader.read_raw(&t.source)?;
+                let dtype = reader.tensor_info(&t.source).unwrap().dtype.clone();
+                *inexact += emit(hashing, t, raw, &dtype, &[])?;
+                xxhash_rust::xxh3::xxh3_64(raw)
+            }
+            Origin::Fused => {
+                let values = fused(reader, lora.context("falta la LoRA")?, &t.source)?;
+                let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                emit(hashing, t, &raw, "F32", &[])?;
+                xxhash_rust::xxh3::xxh3_64(reader.read_raw(&t.source)?)
+            }
+            Origin::LastFrame => {
+                let raw = reader.read_raw(&t.source)?;
+                let info = reader.tensor_info(&t.source).unwrap();
+                let width = if info.dtype == "F32" { 4 } else { 2 };
+                *inexact += emit(hashing, t, &last_frame(raw, &info.shape, width), &info.dtype, &[])?;
+                xxhash_rust::xxh3::xxh3_64(raw)
+            }
+            Origin::Table(bytes) => {
+                emit(hashing, t, bytes, "F16", &[])?;
+                xxhash_rust::xxh3::xxh3_64(bytes)
+            }
+        };
+        Ok(source_hash)
     })?;
-    Ok((at, end, layout, hashes))
+    Ok(written)
 }
 
 fn planned(canonical: String, source: &str, layer: i32, shape: Vec<usize>, dtype: &'static str) -> Planned {
@@ -540,10 +528,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let mut inexact = table_inexact;
     let mut builder = Builder::create(o.out)?;
     let text_payload = write_payload(&mut builder, &text_plan, &text_origins, &text_reader, None, &mut inexact)?;
-    let (tok_at, tok_hash) = builder.payload(tokenizer.len() as u64, 4096, |w| { w.write_all(&tokenizer)?; Ok(()) })?;
-    let (cfg_at, cfg_hash) = builder.payload(config.len() as u64, 4096, |w| { w.write_all(&config)?; Ok(()) })?;
+    let (tok_at, tok_hash) = builder.resource(&tokenizer)?;
+    let (cfg_at, cfg_hash) = builder.resource(&config)?;
     let tpl = match &template {
-        Some(bytes) => Some(builder.payload(bytes.len() as u64, 4096, |w| { w.write_all(bytes)?; Ok(()) })?),
+        Some(bytes) => Some(builder.resource(bytes)?),
         None => None,
     };
     let dit_payload = write_payload(&mut builder, &dit_plan, &dit_origins, &dit_reader, Some(&lora), &mut inexact)?;
@@ -629,9 +617,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
 
     let identity = md.identity();
     let lora_name = o.lora.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    md.provenance.push(Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
-        version: env!("CARGO_PKG_VERSION").into(), commit: o.commit.into(), input: [0; 16], output: identity,
-        calibration: String::new(), touched: vec![], params: vec![
+    md.provenance.push(Step::convert(o.commit, identity, vec![
             Property { key: "family".into(), value: Value::Str("qimage2512".into()) },
             Property { key: "profile".into(), value: Value::Str(o.levels.describe()) },
             Property { key: "lora".into(), value: Value::Str(lora_name) },
@@ -641,13 +627,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
             Property { key: "base_id".into(), value: Value::Str(base_id) },
             Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
-        ] });
+        ]));
     builder.finish(md)?;
 
-    let opened = open(o.out)?;
-    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
-    let bad = verify_tensors(o.out, &opened.metadata)?;
-    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    reopen_verified(o.out, identity)?;
     Ok(identity)
 }
 
@@ -723,7 +706,7 @@ mod tests {
     fn tables_match_the_reference_modulation() {
         let hnf = std::env::var("QIMAGE2512_HNF").expect("QIMAGE2512_HNF");
         let reference = std::path::PathBuf::from(std::env::var("QIMAGE2512_REF").expect("QIMAGE2512_REF"));
-        let opened = open(Path::new(&hnf)).unwrap();
+        let opened = crate::file::open(Path::new(&hnf)).unwrap();
         let data = std::fs::read(&hnf).unwrap();
         let table = |name: &str| -> (Vec<usize>, Vec<f32>) {
             let t = opened.metadata.tensors.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("falta {name}"));

@@ -5,7 +5,7 @@
 //! texto y declara su fórmula de memoria. La configuración TNIH gana la parte de visión
 //! (VisionModelConfigBin y GM4V) detrás de la de texto, cuyos bytes no cambian. Así el 26B
 //! refinado con GPTQ gana visión sin volver a convertir ni a refinar.
-use crate::file::{open, verify_tensors, Builder};
+use crate::file::{open, reopen_verified, Builder};
 use crate::format::{align_up, xxh3_128};
 use crate::hints::binary::append_vision;
 use crate::mapping::gemma4_unified_vision::Gemma4UnifiedVisionMapper;
@@ -304,10 +304,7 @@ pub fn add_vision(from: &Path, model: &Path, to: &Path, commit: &str) -> Result<
         ] });
     builder.finish(md)?;
 
-    let opened = open(to)?;
-    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
-    let bad = verify_tensors(to, &opened.metadata)?;
-    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    reopen_verified(to, identity)?;
     Ok(Report { tensors: tower.tensors(), weight_bytes: tower.weight_bytes(), inexact: written.inexact,
         scratch_bytes_at_max: tower.scratch_bytes_at_max, identity })
 }

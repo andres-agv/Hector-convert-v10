@@ -7,12 +7,11 @@
 //! grandes; atención y embedding siguen en HQ8, como en el 26B. Normas y escalares, en FP16. Con `vision`, la torre va en el mismo
 //! fichero como componente VISION opcional (vision.rs). Cada tensor de texto va alineado a 4 KiB
 //! y su xxh3-128 se calcula mientras se escribe, como en la conversión del MoE.
-use crate::file::{open, verify_tensors, Builder};
-use crate::format::align_up;
+use crate::file::{reopen_verified, Builder};
 use crate::hints::binary::build_execution_hints_binary;
 use crate::mapping::gemma4::Gemma4Mapper;
 use crate::mapping::{ModelMapper, QuantHint};
-use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
+use crate::metadata::{kind, Component, Metadata, Property, Step, Tensor, Value};
 use crate::vision::Tower;
 use crate::SafetensorReader;
 use anyhow::{ensure, Context, Result};
@@ -74,7 +73,6 @@ pub struct Options<'a> {
     pub importance: Option<&'a Path>,
 }
 
-const TENSOR_ALIGN: u64 = 4096;
 /// Filas por tanda al cuantizar: acota la RAM con la tabla PLE (262144 × 10752).
 const ROWS_PER_BATCH: usize = 1024;
 
@@ -176,14 +174,6 @@ fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp: &[f32]) ->
     Ok(())
 }
 
-struct Hashing<'a> { inner: &'a mut dyn Write, state: xxhash_rust::xxh3::Xxh3, written: u64 }
-impl Write for Hashing<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?; self.state.update(&buf[..n]); self.written += n as u64; Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
-}
-
 pub fn convert(o: &Options) -> Result<[u8; 16]> {
     ensure!(!o.out.exists(), "{} ya existe", o.out.display());
     let root: serde_json::Value = serde_json::from_slice(&std::fs::read(o.model.join("config.json"))?)?;
@@ -225,33 +215,19 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let template = std::fs::read(o.model.join("chat_template.jinja")).ok();
     let base_id = crate::base_id::compute(o.model)?;
 
-    let mut layout = Vec::with_capacity(plan.len());
-    let mut end = 0u64;
-    for t in &plan { let at = align_up(end, TENSOR_ALIGN); layout.push(at); end = at + t.bytes; }
-    let text_size = end;
-
-    let mut hashes = Vec::with_capacity(plan.len());
     let mut builder = Builder::create(o.out)?;
-    let (text_at, _) = builder.payload(text_size, 4096, |w| {
-        let mut written = 0u64;
-        for (t, &at) in plan.iter().zip(&layout) {
-            w.write_all(&vec![0u8; (at - written) as usize])?;
-            let info = reader.tensor_info(&t.source).unwrap();
-            let raw = reader.read_raw(&t.source)?;
-            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            let imp = importance(o.importance, t)?;
-            emit(&mut hashing, t, raw, &info.dtype, &imp)?;
-            ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
-            hashes.push((hashing.state.digest128().to_le_bytes(), xxhash_rust::xxh3::xxh3_64(raw)));
-            written = at + t.bytes;
-            eprintln!("{}/{} {} {}", hashes.len(), plan.len(), t.canonical, t.dtype);
-        }
-        Ok(())
+    let (text_at, text_size, layout, hashes) = builder.tensors(&plan, |t| (t.canonical.as_str(), t.bytes), |i, t, hashing| {
+        let info = reader.tensor_info(&t.source).unwrap();
+        let raw = reader.read_raw(&t.source)?;
+        let imp = importance(o.importance, t)?;
+        emit(hashing, t, raw, &info.dtype, &imp)?;
+        eprintln!("{}/{} {} {}", i + 1, plan.len(), t.canonical, t.dtype);
+        Ok(xxhash_rust::xxh3::xxh3_64(raw))
     })?;
-    let (tok_at, tok_hash) = builder.payload(tokenizer.len() as u64, 4096, |w| { w.write_all(&tokenizer)?; Ok(()) })?;
-    let (cfg_at, cfg_hash) = builder.payload(config.len() as u64, 4096, |w| { w.write_all(&config)?; Ok(()) })?;
+    let (tok_at, tok_hash) = builder.resource(&tokenizer)?;
+    let (cfg_at, cfg_hash) = builder.resource(&config)?;
     let tpl = match &template {
-        Some(bytes) => Some(builder.payload(bytes.len() as u64, 4096, |w| { w.write_all(bytes)?; Ok(()) })?),
+        Some(bytes) => Some(builder.resource(bytes)?),
         None => None,
     };
     let written = match &tower { Some(t) => Some(t.write(&mut builder)?), None => None };
@@ -266,14 +242,11 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         weight_bytes += t.bytes;
     }
     let n = md.tensors.len() as u32;
-    let component = |id, kind, required, name: &str, offset, size, first, count, weight, hash| Component {
-        id, kind, required, name: name.into(), payload_offset: offset, payload_size: size, alignment: 4096, weight_bytes: weight,
-        memory: None, first_tensor: first, tensor_count: count, depends_on: None, composite: [0; 16], bytes_hash: hash };
-    md.components.push(component(1, kind::TEXT, true, "texto", text_at, text_size, 0, n, weight_bytes, [0; 16]));
-    md.components.push(component(2, kind::TOKENIZER, true, "tokenizer HTF3", tok_at, tokenizer.len() as u64, n, 0, 0, tok_hash));
-    md.components.push(component(3, kind::CONFIG, true, "configuración TNIH", cfg_at, config.len() as u64, n, 0, 0, cfg_hash));
+    md.components.push(Component::new(1, kind::TEXT, true, "texto", text_at, text_size, 0, n, weight_bytes, [0; 16]));
+    md.components.push(Component::new(2, kind::TOKENIZER, true, "tokenizer HTF3", tok_at, tokenizer.len() as u64, n, 0, 0, tok_hash));
+    md.components.push(Component::new(3, kind::CONFIG, true, "configuración TNIH", cfg_at, config.len() as u64, n, 0, 0, cfg_hash));
     if let (Some((at, hash)), Some(bytes)) = (tpl, &template) {
-        md.components.push(component(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
+        md.components.push(Component::new(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
     }
     if let Some(cap) = softcap {
         md.properties.push((3, Property { key: "final_logit_softcapping".into(), value: Value::Real(cap) }));
@@ -303,14 +276,9 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         params.push(Property { key: "vision_fp16_inexact_values".into(), value: Value::Int(w.inexact as i64) });
     }
     let identity = md.identity();
-    md.provenance.push(Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
-        version: env!("CARGO_PKG_VERSION").into(), commit: o.commit.into(), input: [0; 16], output: identity,
-        calibration: String::new(), touched: vec![], params });
+    md.provenance.push(Step::convert(o.commit, identity, params));
     builder.finish(md)?;
 
-    let opened = open(o.out)?;
-    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
-    let bad = verify_tensors(o.out, &opened.metadata)?;
-    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    reopen_verified(o.out, identity)?;
     Ok(identity)
 }
