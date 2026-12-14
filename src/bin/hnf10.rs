@@ -161,10 +161,12 @@ fn main() -> Result<()> {
         }
         Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, lora, pasos, bloques, commit, threads } => {
             rayon_threads(threads)?;
+            // Las opciones sueltas de Gemma 4: las demás familias eligen formato con --escalones.
+            let gemma_options = compacto || dense_hq8 || ple.is_some() || embedding.is_some() || attention.is_some()
+                || attention_v.is_some() || mlp.is_some() || mlp_down.is_some() || like.is_some();
             if helios_convert_v10::qimage2512::is_qimage2512(&model) {
                 // Qwen-Image-2512 con su LoRA Lightning: escalones por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
-                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                anyhow::ensure!(!vision && !gemma_options && experts_down_hq52.is_none() && importance.is_none(),
                     "Qwen-Image-2512 elige formato con --escalones (text, dit, io o todo) y la LoRA con --lora");
                 let lora = anyhow::Context::context(lora.as_deref(), "Qwen-Image-2512 necesita --lora (la LoRA Lightning): la modulación se precalcula para sus pasos")?;
                 let levels = match &escalones {
@@ -179,10 +181,8 @@ fn main() -> Result<()> {
             anyhow::ensure!(lora.is_none() && bloques.is_none(), "--lora y --bloques son de Qwen-Image-2512");
             if helios_convert_v10::inkling2::is_inkling2(&model) {
                 // Inkling 2 Mini, con sus nombres originales: escalones por --escalones (emb, head, attn, experts).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none()
-                    && attention.is_none() && attention_v.is_none() && mlp.is_none() && mlp_down.is_none() && like.is_none()
-                    && importance.is_none(),
-                    "Inkling 2 elige formato con --escalones (emb, head, attn, experts o todo); la visión aún no se convierte");
+                anyhow::ensure!(!vision && !gemma_options && experts_down_hq52.is_none() && importance.is_none(),
+                    "Inkling 2 elige formato con --escalones (emb, head, attn, experts o todo) y lleva la visión siempre, sin --vision");
                 let levels = match &escalones {
                     Some(spec) => helios_convert_v10::inkling2::Levels::parse(spec)?,
                     None => helios_convert_v10::inkling2::Levels::fp16(),
@@ -194,8 +194,7 @@ fn main() -> Result<()> {
             }
             if helios_convert_v10::qimage21::is_qimage21(&model) {
                 // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
-                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                anyhow::ensure!(!vision && !gemma_options && experts_down_hq52.is_none() && importance.is_none(),
                     "Qwen-Image-2.1 elige formato con --escalones (text, dit, io o todo) y lleva la visión siempre");
                 let levels = match &escalones {
                     Some(spec) => helios_convert_v10::qimage21::Levels::parse(spec)?,
@@ -208,8 +207,7 @@ fn main() -> Result<()> {
             }
             if helios_convert_v10::flux2::is_flux2(&model) {
                 // FLUX.2 [klein], en formato diffusers: sus escalones van por --escalones (text, dit, io).
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
-                    && mlp.is_none() && mlp_down.is_none() && like.is_none() && importance.is_none(),
+                anyhow::ensure!(!vision && !gemma_options && experts_down_hq52.is_none() && importance.is_none(),
                     "FLUX.2 elige formato con --escalones (text, dit, io o todo): las demás opciones no aplican");
                 let levels = match &escalones {
                     Some(spec) => helios_convert_v10::flux2::Levels::parse(spec)?,
@@ -222,8 +220,7 @@ fn main() -> Result<()> {
             }
             if helios_convert_v10::minicpm5::is_minicpm5(&model) {
                 // MiniCPM5 MoE: escalones por --escalones (emb, head, attn, mlp, mlp_down, experts), como Qwen3.5.
-                anyhow::ensure!(!vision && !compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none()
-                    && attention_v.is_none() && mlp.is_none() && mlp_down.is_none() && like.is_none(),
+                anyhow::ensure!(!vision && !gemma_options,
                     "MiniCPM5 elige formato con --escalones y no tiene visión");
                 let down_hq52 = parse_layers(experts_down_hq52.as_deref().unwrap_or(""))?;
                 let levels = match &escalones {
@@ -239,8 +236,7 @@ fn main() -> Result<()> {
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
             if config["model_type"] == "qwen3_5" || config["model_type"] == "qwen3_5_moe" || config["model_type"] == "qwen4_moe" {
                 // La familia Qwen3.5: sus escalones van por --escalones, no por las opciones de Gemma.
-                anyhow::ensure!(!compacto && !dense_hq8 && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
-                    && mlp.is_none() && mlp_down.is_none() && like.is_none(),
+                anyhow::ensure!(!gemma_options,
                     "Qwen3.5 elige formato con --escalones: las opciones de Gemma no aplican");
                 let down_hq52 = parse_layers(experts_down_hq52.as_deref().unwrap_or(""))?;
                 let levels = match &escalones {

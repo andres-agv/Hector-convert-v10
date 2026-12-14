@@ -2,6 +2,8 @@
 name = "helios-convert-v10"
 version = "0.1.0"
 edition = "2021"
+# `File::try_lock` (file.rs) es estable desde la 1.89.
+rust-version = "1.89"
 description = "HELIOS Native Format v10 container: writer, reader, seal and migration from HNFv9"
 authors = ["Andrés García <andres@helios.ai>"]
 license = "MIT"

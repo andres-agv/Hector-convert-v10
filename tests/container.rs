@@ -261,3 +261,21 @@ fn seal_checks_resources_and_index_checks_geometry() {
     logical.tensors[0].logical_last = 99;
     assert!(logical.validate(offset).unwrap_err().to_string().contains("lógicas"));
 }
+
+/// El hash por trozos da lo mismo que el de una pieza, también cuando el tramo no cae en
+/// múltiplos del trozo ni empieza en cero.
+#[test]
+fn range_hasher_matches_one_shot_across_chunks() {
+    use helios_convert_v10::file::RangeHasher;
+    let path = temp("trozos");
+    let bytes: Vec<u8> = (0..(40u32 << 20) + 12345).map(|i| (i ^ (i >> 11)) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut hasher = RangeHasher::new();
+    for (offset, size) in [(0usize, 0usize), (7, 1000), (3, 16 << 20), (5, (16 << 20) + 1), (4097, bytes.len() - 4097), (0, 9)] {
+        assert_eq!(hasher.hash(&file, offset as u64, size as u64).unwrap(),
+            helios_convert_v10::format::xxh3_128(&bytes[offset..offset + size]), "tramo {offset}+{size}");
+    }
+    assert!(hasher.hash(&file, 10, bytes.len() as u64).is_err(), "leer pasado el final es un error");
+    let _ = std::fs::remove_file(&path);
+}
