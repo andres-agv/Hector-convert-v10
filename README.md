@@ -62,6 +62,10 @@ target/release/hnf10 convert --model Qwen4-35B-A3B/ --out qwen4-35b-a3b.v10.hnf 
     --escalones todo=hq8,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
 ```
 
+Con `--mtp` el Qwen4 lleva también su capa MTP (`mtp.*`, ~0,5 GB; docs/HNFV10.md §25), la que
+propone tokens para la decodificación especulativa. Sus piezas toman el escalón de su grupo; sin
+importancia propia (se calcula pasando el modelo, que no pasa por ella), va sin calibrar.
+
 En FLUX.2 los grupos son `text` (codificador), `dit` (bloques del DiT), `io` (el resto del DiT) y
 `todo`; el VAE va siempre en FP16. La carpeta es la del checkpoint de diffusers:
 

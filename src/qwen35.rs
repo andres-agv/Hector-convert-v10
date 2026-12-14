@@ -34,7 +34,8 @@
 //! de matrices por separado (embedding, cabeza, atención, capa lineal, MLP y expertos), para
 //! poder medir qué aguanta cada uno. Normas, vectores, la convolución, las puertas `lin.a` y
 //! `lin.b`, el enrutador y la puerta del experto compartido se quedan siempre en FP16. Se dejan
-//! fuera la torre visual (`model.visual.*`) y el módulo de predicción múltiple (`mtp.*`).
+//! fuera la torre visual (`model.visual.*`, salvo con `vision`) y el módulo de predicción
+//! múltiple (`mtp.*`, salvo con `mtp` en el Qwen4: ver `map_mtp`).
 //!
 //! **Qwen4 MoE** (`model_type: qwen4_moe`) es esta familia con dos piezas más, y va por aquí:
 //!
@@ -70,6 +71,8 @@ pub struct Options<'a> {
     pub levels: Levels,
     /// Añade la torre visual como componente opcional, en FP16 y sin cuantizar.
     pub vision: bool,
+    /// Qwen4: guarda la capa MTP con nombres `mtp.*` (ver `map_mtp`); si no, se deja fuera.
+    pub mtp: bool,
     /// Importancia por columna para lo que vaya en HQ44 o HQ52 (`scripts/importancia.py`): un
     /// `<dir>/<nombre del peso en el checkpoint>.f32` por matriz, un f32 por columna de
     /// entrada. Con ella, cada una de esas matrices tiene que traer la suya; sin ella, HQ44 va
@@ -93,6 +96,8 @@ fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     }
     let cols = if experts { t.shape[0] * t.shape[2] } else { t.shape[1] };
     let path = dir.join(format!("{}.f32", t.source));
+    // La importancia sale de pasar el modelo, que no pasa por el MTP: sin la suya, va sin calibrar.
+    if t.canonical.starts_with("text.mtp.") && !path.exists() { return Ok(Vec::new()); }
     let bytes = std::fs::read(&path).with_context(|| format!("falta la importancia {}", path.display()))?;
     ensure!(bytes.len() == cols * 4, "{}: la importancia trae {} bytes y se esperan {}", t.source, bytes.len(), cols * 4);
     Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
@@ -162,7 +167,7 @@ impl Levels {
     /// El escalón de un tensor por su nombre canónico (sin el prefijo `text.`).
     pub(crate) fn of(&self, canonical: &str, shape: &[usize]) -> Result<&'static str> {
         let part = canonical.rsplit_once('.').map_or(canonical, |(head, _)| head);
-        let part = part.split_once('.').filter(|(first, _)| first.starts_with("layer")).map_or(part, |(_, rest)| rest);
+        let part = part.split_once('.').filter(|(first, _)| first.starts_with("layer") || *first == "mtp").map_or(part, |(_, rest)| rest);
         let level = match part {
             "token_embedding" => self.emb,
             "lm_head" => self.head,
@@ -318,6 +323,39 @@ pub fn map_vision(name: &str) -> Option<(String, i32)> {
 fn skipped(name: &str) -> bool {
     name.starts_with("model.visual.") || name.starts_with("mtp.")
 }
+
+/// Nombre canónico de un tensor de la capa MTP del Qwen4 (`mtp.*`), la que propone el token
+/// siguiente al siguiente para la decodificación especulativa. Va con nombres `mtp.<pieza>` y
+/// no `layerN.`: para el motor no es una capa más del modelo, sino lo que se pasa después.
+///
+/// | checkpoint | canónico | |
+/// |---|---|---|
+/// | `fc_hidden`, `fc_embedding` | `mtp.fc_hidden`, `mtp.fc_embedding` | 2048×2048; la primera, a cada corriente |
+/// | `pre_fc_norm_hidden`, `pre_fc_norm_embedding` | `mtp.norm_hidden`, `mtp.norm_embedding` | 1 + peso; la primera sobre las 4 corrientes a la vez |
+/// | `layers.0.*` | `mtp.<lo de una capa de atención>` | `mtp.attn.*`, `mtp.moe.*`, `mtp.hc_attn.*`… |
+/// | `hyper_connection_mixer.*` | `mtp.hc_out.*` | su último mezclador, sin inject |
+pub fn map_mtp(name: &str) -> Option<Mapped> {
+    let rest = name.strip_prefix("mtp.")?;
+    let mtp = |canonical: &str, plus_one| Some(Mapped { canonical: format!("mtp.{canonical}"), layer: -1, plus_one });
+    match rest {
+        "fc_hidden.weight" => return mtp("fc_hidden.weight", false),
+        "fc_embedding.weight" => return mtp("fc_embedding.weight", false),
+        "pre_fc_norm_hidden.weight" => return mtp("norm_hidden.weight", true),
+        "pre_fc_norm_embedding.weight" => return mtp("norm_embedding.weight", true),
+        "hyper_connection_mixer.hc_norm.weight" => return mtp("hc_out.norm.weight", true),
+        "hyper_connection_mixer.input_mix_weight_down.weight" => return mtp("hc_out.down.weight", false),
+        "hyper_connection_mixer.input_mix_weight_up.weight" => return mtp("hc_out.up.weight", false),
+        _ => {}
+    }
+    let part = rest.strip_prefix("layers.0.")?;
+    let layer = map_tensor(&format!("model.language_model.layers.0.{part}"))?;
+    let canonical = layer.canonical.strip_prefix("layer0.")?;
+    mtp(canonical, layer.plus_one)
+}
+
+/// Tensores del MTP del Qwen4 con `--mtp`: los de una capa de atención con MoE e
+/// hyper-connections, sus dos proyecciones, sus dos normas y su último mezclador.
+pub const MTP_TENSORS: usize = 31;
 
 /// Las marcas del chat (ChatML) para el formato propio del motor, el que usa cuando no recibe
 /// la conversación ya formateada con la plantilla Jinja. Son las que escribe esa plantilla:
@@ -568,7 +606,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
                 continue;
             }
         }
-        let Some(m) = map_tensor(name) else {
+        let mapped = if o.mtp && name.starts_with("mtp.") {
+            Some(map_mtp(name).with_context(|| format!("{name}: tensor del MTP que esta conversión no conoce"))?)
+        } else { map_tensor(name) };
+        let Some(m) = mapped else {
             ensure!(skipped(name), "{name}: tensor que esta conversión no conoce");
             continue;
         };
@@ -610,7 +651,9 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             dtype, bytes: stored_bytes(dtype, (rows * cols) as u64), parts: parts.into_iter().map(|(_, n)| n).collect() });
     }
     plan.sort_by(|a, b| (a.layer, &a.canonical).cmp(&(b.layer, &b.canonical)));
-    let expected = if qwen4 { expected_tensors_qwen4(&letters, tied, ple.len()) } else { expected_tensors(&letters, moe, tied) };
+    ensure!(!o.mtp || qwen4, "--mtp es del Qwen4");
+    let expected = if qwen4 { expected_tensors_qwen4(&letters, tied, ple.len()) } else { expected_tensors(&letters, moe, tied) }
+        + if o.mtp { MTP_TENSORS } else { 0 };
     ensure!(plan.len() == expected, "{} tensores de texto y se esperaban {expected}", plan.len());
     ensure!(o.experts_down_hq52.is_empty() || moe, "--experts-down-hq52 es de los modelos MoE");
     ensure!(o.experts_down_hq52.iter().all(|&l| l < letters.len()),
@@ -893,6 +936,27 @@ mod tests {
             assert!(map_tensor(&format!("model.language_model.{name}")).unwrap().plus_one, "{name}");
         }
         assert!(!map_tensor("model.language_model.layers.0.linear_attn.norm.weight").unwrap().plus_one);
+    }
+
+    #[test]
+    fn mtp_maps_like_an_attention_layer_under_its_own_prefix() {
+        let m = |name: &str| map_mtp(name).map(|m| (m.canonical, m.layer, m.plus_one));
+        assert_eq!(m("mtp.fc_hidden.weight"), Some(("mtp.fc_hidden.weight".into(), -1, false)));
+        assert_eq!(m("mtp.pre_fc_norm_hidden.weight"), Some(("mtp.norm_hidden.weight".into(), -1, true)));
+        assert_eq!(m("mtp.hyper_connection_mixer.input_mix_weight_up.weight"), Some(("mtp.hc_out.up.weight".into(), -1, false)));
+        assert_eq!(m("mtp.layers.0.self_attn.q_norm.weight"), Some(("mtp.attn.q_norm.weight".into(), -1, true)));
+        assert_eq!(m("mtp.layers.0.mlp.experts.down_proj"), Some(("mtp.moe.experts.down.weight".into(), -1, false)));
+        assert_eq!(m("mtp.layers.0.self_attn.indexer.index_qk_proj.weight"), Some(("mtp.attn.indexer.qk.weight".into(), -1, false)));
+        assert_eq!(m("mtp.layers.1.self_attn.q_proj.weight"), None);
+        assert_eq!(m("mtp.algo_nuevo.weight"), None);
+    }
+
+    #[test]
+    fn mtp_parts_take_the_level_of_their_group() {
+        let levels = Levels::parse("todo=hq44,attn=hq52,experts=hq44").unwrap();
+        assert_eq!(levels.of("mtp.attn.q_proj.weight", &[8192, 2048]).unwrap(), "hq52");
+        assert_eq!(levels.of("mtp.moe.experts.gate_up.weight", &[256, 1024, 2048]).unwrap(), "hq44");
+        assert_eq!(levels.of("mtp.fc_hidden.weight", &[2048, 2048]).unwrap(), "fp16");
     }
 
     #[test]
