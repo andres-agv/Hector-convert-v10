@@ -4,18 +4,11 @@
 //! a tocar. Una herramienta externa (`hnf_refine` en Héctor) escribe esos pesos. `seal` recalcula
 //! sus hashes, comprueba que los demás tensores no cambiaron y cierra el paso. Si se cortó a
 //! medias, `repair` cancela el paso cuando los pesos siguen intactos.
-use crate::file::{open, Session};
-use crate::format::{xxh3_128, State};
+use crate::file::{open, RangeHasher, Session};
+use crate::format::State;
 use crate::metadata::{step, Metadata, Property, Step, Value};
 use anyhow::{bail, ensure, Context, Result};
-use crate::pio::FileExt;
 use std::path::Path;
-
-fn tensor_hash(session: &Session, offset: u64, size: u64) -> Result<[u8; 16]> {
-    let mut buf = vec![0u8; usize::try_from(size)?];
-    session.file().read_exact_at(&mut buf, offset)?;
-    Ok(xxh3_128(&buf))
-}
 
 /// Copia `from` en `to` y deja la copia «en curso» para que `tool` modifique los tensores cuyo
 /// nombre contiene `pattern`. Devuelve cuántos tensores quedan marcados.
@@ -38,9 +31,9 @@ pub fn begin_edit(from: &Path, to: &Path, tool: &str, pattern: &str, kind: u32) 
 
 /// Tokenizer, configuración, plantilla…: una edición de pesos no los toca, así que tienen que
 /// seguir con su hash antes de cerrar.
-fn check_resources(session: &Session, md: &Metadata) -> Result<()> {
+fn check_resources(session: &Session, md: &Metadata, hasher: &mut RangeHasher) -> Result<()> {
     for c in md.components.iter().filter(|c| c.tensor_count == 0 && c.payload_size > 0) {
-        ensure!(tensor_hash(session, c.payload_offset, c.payload_size)? == c.bytes_hash,
+        ensure!(hasher.hash(session.file(), c.payload_offset, c.payload_size)? == c.bytes_hash,
             "el recurso {} cambió durante la edición", c.name);
     }
     Ok(())
@@ -60,12 +53,13 @@ pub fn seal(path: &Path, params: Vec<Property>, calibration: &str) -> Result<usi
     ensure!(session.current().header.state == State::InProgress, "{} no tiene una edición en curso", path.display());
     let mut md = session.current().metadata.clone();
     let i = pending(&md)?;
-    check_resources(&session, &md)?;
+    let mut hasher = RangeHasher::new();
+    check_resources(&session, &md, &mut hasher)?;
     let touched: std::collections::HashSet<String> = md.provenance[i].touched.iter().cloned().collect();
     let mut changed = 0;
     for t in 0..md.tensors.len() {
         let (offset, size, name) = (md.tensors[t].offset, md.tensors[t].size, md.tensors[t].name.clone());
-        let hash = tensor_hash(&session, offset, size)?;
+        let hash = hasher.hash(session.file(), offset, size)?;
         if touched.contains(&name) {
             if hash != md.tensors[t].hash { changed += 1; }
             md.tensors[t].hash = hash;
@@ -93,9 +87,10 @@ pub fn repair(path: &Path) -> Result<()> {
     ensure!(session.current().header.state == State::InProgress, "{} no necesita reparación", path.display());
     let mut md = session.current().metadata.clone();
     let i = pending(&md)?;
-    check_resources(&session, &md)?;
+    let mut hasher = RangeHasher::new();
+    check_resources(&session, &md, &mut hasher)?;
     for t in &md.tensors {
-        if tensor_hash(&session, t.offset, t.size)? != t.hash {
+        if hasher.hash(session.file(), t.offset, t.size)? != t.hash {
             bail!("{} ya cambió: termina la edición (vuelve a lanzar la herramienta y sella) o regenera el fichero", t.name);
         }
     }

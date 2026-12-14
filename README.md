@@ -29,7 +29,7 @@ falta una pieza no se convierte.
 cargo build --release
 ```
 
-Deja `target/release/hnf10` (el conversor) y `target/release/escalones` (curva de tamaño y
+Pide Rust 1.89 o posterior. Deja `target/release/hnf10` (el conversor) y `target/release/escalones` (curva de tamaño y
 error de los formatos sobre pesos reales).
 
 ## Uso
@@ -44,13 +44,14 @@ En las familias Qwen el formato se elige por grupos con `--escalones grupo=escal
 
 | Grupo | Qué es | Escalones |
 |---|---|---|
-| `emb`, `head` | embedding y cabeza | `fp16`, `hq8`, `hq52`, `hq44` |
+| `emb`, `head` | embedding y cabeza | `fp16`, `hq8`, `hq52`, `hq44`, `hq31_g16` (3,75 bits) |
 | `attn`, `lin`, `mlp` | atención, DeltaNet y MLP (o experto compartido) | ídem |
-| `experts` | expertos del MoE | `fp16`, `hq44` |
+| `mlp_down` | solo el `down` de la MLP; pisa a `mlp` | ídem |
+| `experts` | expertos del MoE | `fp16`, `hq44`, `hq31_g16` |
 | `ple` | tabla de n-gramas del Qwen4 | `fp16`, `q8`, `iq4nl` (bloques de 32) |
 | `todo` | todos menos `experts` y `ple` | |
 
-Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44 o HQ52 se cuantiza
+Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44, HQ52 o HQ31_G16 se cuantiza
 con la importancia por columna de cada matriz, que captura `scripts/importancia.py` con transformers
 sobre unos textos de calibración (no los que se vayan a usar para evaluar). En el Qwen3.5 9B
 todo en HQ44 da de 2 a 4 puntos más de acierto con el mismo tamaño (docs/HNFV10.md §17).
