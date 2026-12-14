@@ -92,6 +92,24 @@ pub fn verify_tensors(path: &Path, metadata: &Metadata) -> Result<Vec<String>> {
     Ok(bad)
 }
 
+/// Reabre un fichero recién escrito y comprueba que es el que se quiso escribir: la identidad
+/// de la cabecera y el hash de cada tensor y de cada recurso.
+pub fn reopen_verified(path: &Path, identity: [u8; 16]) -> Result<Opened> {
+    let opened = open(path)?;
+    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
+    let bad = verify_tensors(path, &opened.metadata)?;
+    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    Ok(opened)
+}
+
+/// Dentro de un payload de pesos cada tensor empieza en un múltiplo de 4 KiB.
+pub const TENSOR_ALIGN: u64 = 4096;
+
+/// Lo que deja `Builder::tensors`: dónde empieza el payload, su tamaño, el offset de cada tensor
+/// dentro de él y, por tensor, el xxh3-128 de lo escrito y lo que devolvió quien lo escribió
+/// (el hash del tensor de origen).
+pub type Tensors<S> = (u64, u64, Vec<u64>, Vec<([u8; 16], S)>);
+
 /// Escritor de un HNFv10 nuevo: payloads en orden y, al final, metadatos y cabecera A.
 pub struct Builder {
     file: File,
@@ -113,12 +131,44 @@ impl Builder {
         let offset = align_up(self.end, alignment);
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.write_all(&vec![0u8; (offset - self.end) as usize])?;
-        let mut hashing = Hashing { inner: &mut self.file, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
+        let mut hashing = Hashing::new(&mut self.file);
         fill(&mut hashing)?;
         ensure!(hashing.written == size, "payload de {} bytes, se esperaban {size}", hashing.written);
         let hash = hashing.state.digest128().to_le_bytes();
         self.end = offset + size;
         Ok((offset, hash))
+    }
+
+    /// Un recurso sin tensores (tokenizer, configuración, plantilla) en su propio payload.
+    /// Devuelve su offset y su hash.
+    pub fn resource(&mut self, bytes: &[u8]) -> Result<(u64, [u8; 16])> {
+        self.payload(bytes.len() as u64, ALIGN, |w| { w.write_all(bytes)?; Ok(()) })
+    }
+
+    /// Un payload con los tensores de `items` en orden, cada uno alineado a `TENSOR_ALIGN`.
+    /// `describe` da el nombre y los bytes que ocupa cada uno; `write` lo escribe (recibe su
+    /// índice) y devuelve lo que haya que guardar con él. Que escriba justo los bytes previstos
+    /// se comprueba aquí, y aquí se hace el hash de lo escrito.
+    pub fn tensors<T, S>(&mut self, items: &[T], describe: impl for<'a> Fn(&'a T) -> (&'a str, u64),
+                         mut write: impl FnMut(usize, &T, &mut Hashing) -> Result<S>) -> Result<Tensors<S>> {
+        let mut layout = Vec::with_capacity(items.len());
+        let mut end = 0u64;
+        for t in items { let at = align_up(end, TENSOR_ALIGN); layout.push(at); end = at + describe(t).1; }
+        let mut hashes = Vec::with_capacity(items.len());
+        let (at, _) = self.payload(end, ALIGN, |w| {
+            let mut written = 0u64;
+            for (i, (t, &at)) in items.iter().zip(&layout).enumerate() {
+                let (name, bytes) = describe(t);
+                w.write_all(&vec![0u8; (at - written) as usize])?;
+                let mut hashing = Hashing::new(&mut *w);
+                let extra = write(i, t, &mut hashing)?;
+                ensure!(hashing.written == bytes, "{name}: {} bytes escritos, {bytes} previstos", hashing.written);
+                hashes.push((hashing.state.digest128().to_le_bytes(), extra));
+                written = at + bytes;
+            }
+            Ok(())
+        })?;
+        Ok((at, end, layout, hashes))
     }
 
     /// Escribe metadatos y la cabecera A (secuencia 1, completo). La B queda vacía.
@@ -142,7 +192,11 @@ impl Builder {
     }
 }
 
-struct Hashing<'a> { inner: &'a mut File, state: xxhash_rust::xxh3::Xxh3, written: u64 }
+/// Un `Write` que hace el xxh3-128 de lo que pasa por él y cuenta los bytes.
+pub struct Hashing<'a> { pub inner: &'a mut dyn Write, pub state: xxhash_rust::xxh3::Xxh3, pub written: u64 }
+impl<'a> Hashing<'a> {
+    pub fn new(inner: &'a mut dyn Write) -> Self { Hashing { inner, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 } }
+}
 impl Write for Hashing<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?; self.state.update(&buf[..n]); self.written += n as u64; Ok(n)

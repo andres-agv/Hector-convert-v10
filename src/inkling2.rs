@@ -37,11 +37,9 @@
 //!
 //! Lo que el checkpoint trae en FP32 (las consultas del residuo y de los mensajes, el sesgo del
 //! enrutador) se queda en FP32; lo demás pequeño, en FP16.
-use crate::file::{open, verify_tensors, Builder};
-use crate::format::align_up;
+use crate::file::{reopen_verified, Builder};
 use crate::hints::binary::build_execution_hints_binary;
-use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
-use crate::qwen35::Hashing;
+use crate::metadata::{kind, Component, Metadata, Property, Step, Tensor, Value};
 use crate::SafetensorReader;
 use anyhow::{bail, ensure, Context, Result};
 use half::{bf16, f16};
@@ -510,102 +508,77 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let vision = crate::inkling2_vision::plan(&reader, vision_config)?;
     let base_id = crate::base_id::compute(o.model)?;
 
-    let mut layout = Vec::with_capacity(items.len());
-    let mut end = 0u64;
-    for t in &items { let at = align_up(end, crate::qwen35::TENSOR_ALIGN); layout.push(at); end = at + t.bytes; }
-    let text_size = end;
-    let mut hashes = Vec::with_capacity(items.len());
     let mut inexact = 0u64;
     let mut builder = Builder::create(o.out)?;
-    let (text_at, _) = builder.payload(text_size, 4096, |w| {
-        let mut written = 0u64;
-        for (t, &at) in items.iter().zip(&layout) {
-            w.write_all(&vec![0u8; (at - written) as usize])?;
-            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            let mut source = xxhash_rust::xxh3::Xxh3::new();
-            let row = *t.shape.last().unwrap();
-            match &t.source {
-                Source::Plain(name) | Source::Rows(name, _) => {
-                    let info = reader.tensor_info(name).unwrap();
-                    let raw = reader.read_raw(name)?;
-                    source.update(raw);
-                    let width = if info.dtype == "F32" { 4 } else { 2 };
-                    let rows = if let Source::Rows(_, r) = &t.source { *r } else { raw.len() / width / row };
-                    // Por tandas de filas: el embedding entero en f32 pasa de 1,8 GB.
-                    for start in (0..rows).step_by(8192) {
-                        let end = rows.min(start + 8192);
-                        let values = to_f32(&raw[start * row * width..end * row * width], &info.dtype)?;
-                        inexact += write_values(&mut hashing, t.dtype, &values, row, &t.canonical)?;
-                    }
-                }
-                Source::Messages(q, kv) => {
-                    let (qr, kvr) = (reader.read_raw(q)?, reader.read_raw(kv)?);
-                    source.update(qr);
-                    source.update(kvr);
-                    let (qv, kvv) = (to_f32(qr, &reader.tensor_info(q).unwrap().dtype)?, to_f32(kvr, &reader.tensor_info(kv).unwrap().dtype)?);
-                    let mut values = Vec::with_capacity(qv.len() * 2);
-                    for l in 0..loop_layers {
-                        let at = |v: &[f32], i: usize| v[i * hidden..(i + 1) * hidden].to_vec();
-                        values.extend(at(&qv, 2 * l));          // q
-                        values.extend(at(&kvv, 2 * l));         // k
-                        values.extend(at(&kvv, 2 * l + 1));     // v
-                        values.extend(at(&qv, 2 * l + 1));      // mlp
-                    }
-                    inexact += write_values(&mut hashing, t.dtype, &values, row, &t.canonical)?;
-                }
-                Source::Experts(layer, w13) if t.dtype == "nvfp4" || t.dtype == "mxfp8" => {
-                    let e = Experts::open(&reader, *layer, *w13)?;
-                    source.update(e.weight);
-                    if let Some(s) = e.scale { source.update(s); }
-                    for x in 0..e.experts { hashing.write_all(&e.packed(x, *w13)?)?; }
-                }
-                Source::ExpertFactor(layer, w13) => {
-                    let e = Experts::open(&reader, *layer, *w13)?;
-                    let bytes: Vec<u8> = e.factor.iter().flat_map(|f| f.to_le_bytes()).collect();
-                    source.update(&bytes);
-                    hashing.write_all(&bytes)?;
-                }
-                Source::Experts(layer, w13) => {
-                    let e = Experts::open(&reader, *layer, *w13)?;
-                    source.update(e.weight);
-                    if let Some(s) = e.scale { source.update(s); }
-                    for x in 0..e.experts {
-                        let mut values = e.expert(x)?;
-                        if *w13 { values = deinterleave(&values, e.rows, e.cols); }
-                        let values = pad_columns(values, e.cols, row);
-                        inexact += write_values(&mut hashing, t.dtype, &values, row, &t.canonical)?;
-                    }
+    let (text_at, text_size, layout, hashes) = builder.tensors(&items, |t| (t.canonical.as_str(), t.bytes), |_, t, hashing| {
+        let mut source = xxhash_rust::xxh3::Xxh3::new();
+        let row = *t.shape.last().unwrap();
+        match &t.source {
+            Source::Plain(name) | Source::Rows(name, _) => {
+                let info = reader.tensor_info(name).unwrap();
+                let raw = reader.read_raw(name)?;
+                source.update(raw);
+                let width = if info.dtype == "F32" { 4 } else { 2 };
+                let rows = if let Source::Rows(_, r) = &t.source { *r } else { raw.len() / width / row };
+                // Por tandas de filas: el embedding entero en f32 pasa de 1,8 GB.
+                for start in (0..rows).step_by(8192) {
+                    let end = rows.min(start + 8192);
+                    let values = to_f32(&raw[start * row * width..end * row * width], &info.dtype)?;
+                    inexact += write_values(hashing, t.dtype, &values, row, &t.canonical)?;
                 }
             }
-            ensure!(hashing.written == t.bytes, "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes);
-            hashes.push((hashing.state.digest128().to_le_bytes(), source.digest()));
-            written = at + t.bytes;
+            Source::Messages(q, kv) => {
+                let (qr, kvr) = (reader.read_raw(q)?, reader.read_raw(kv)?);
+                source.update(qr);
+                source.update(kvr);
+                let (qv, kvv) = (to_f32(qr, &reader.tensor_info(q).unwrap().dtype)?, to_f32(kvr, &reader.tensor_info(kv).unwrap().dtype)?);
+                let mut values = Vec::with_capacity(qv.len() * 2);
+                for l in 0..loop_layers {
+                    let at = |v: &[f32], i: usize| v[i * hidden..(i + 1) * hidden].to_vec();
+                    values.extend(at(&qv, 2 * l));          // q
+                    values.extend(at(&kvv, 2 * l));         // k
+                    values.extend(at(&kvv, 2 * l + 1));     // v
+                    values.extend(at(&qv, 2 * l + 1));      // mlp
+                }
+                inexact += write_values(hashing, t.dtype, &values, row, &t.canonical)?;
+            }
+            Source::Experts(layer, w13) if t.dtype == "nvfp4" || t.dtype == "mxfp8" => {
+                let e = Experts::open(&reader, *layer, *w13)?;
+                source.update(e.weight);
+                if let Some(s) = e.scale { source.update(s); }
+                for x in 0..e.experts { hashing.write_all(&e.packed(x, *w13)?)?; }
+            }
+            Source::ExpertFactor(layer, w13) => {
+                let e = Experts::open(&reader, *layer, *w13)?;
+                let bytes: Vec<u8> = e.factor.iter().flat_map(|f| f.to_le_bytes()).collect();
+                source.update(&bytes);
+                hashing.write_all(&bytes)?;
+            }
+            Source::Experts(layer, w13) => {
+                let e = Experts::open(&reader, *layer, *w13)?;
+                source.update(e.weight);
+                if let Some(s) = e.scale { source.update(s); }
+                for x in 0..e.experts {
+                    let mut values = e.expert(x)?;
+                    if *w13 { values = deinterleave(&values, e.rows, e.cols); }
+                    let values = pad_columns(values, e.cols, row);
+                    inexact += write_values(hashing, t.dtype, &values, row, &t.canonical)?;
+                }
+            }
         }
-        Ok(())
+        Ok(source.digest())
     })?;
-    let (tok_at, tok_hash) = builder.payload(tokenizer.len() as u64, 4096, |w| { w.write_all(&tokenizer)?; Ok(()) })?;
-    let (cfg_at, cfg_hash) = builder.payload(config.len() as u64, 4096, |w| { w.write_all(&config)?; Ok(()) })?;
+    let (tok_at, tok_hash) = builder.resource(&tokenizer)?;
+    let (cfg_at, cfg_hash) = builder.resource(&config)?;
     let tpl = match &template {
-        Some(bytes) => Some(builder.payload(bytes.len() as u64, 4096, |w| { w.write_all(bytes)?; Ok(()) })?),
+        Some(bytes) => Some(builder.resource(bytes)?),
         None => None,
     };
     // La torre de visión, en FP16 y en su componente.
-    let mut vision_layout = Vec::with_capacity(vision.len());
-    let mut vision_end = 0u64;
-    for t in &vision { let at = align_up(vision_end, crate::qwen35::TENSOR_ALIGN); vision_layout.push(at); vision_end = at + t.bytes(); }
-    let mut vision_hashes = Vec::with_capacity(vision.len());
-    let (vision_at, _) = builder.payload(vision_end, 4096, |w| {
-        let mut written = 0u64;
-        for (t, &at) in vision.iter().zip(&vision_layout) {
-            w.write_all(&vec![0u8; (at - written) as usize])?;
-            let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
-            let (source, n) = crate::inkling2_vision::write(&mut hashing, &reader, t)?;
-            inexact += n;
-            ensure!(hashing.written == t.bytes(), "{}: {} bytes escritos, {} previstos", t.canonical, hashing.written, t.bytes());
-            vision_hashes.push((hashing.state.digest128().to_le_bytes(), source));
-            written = at + t.bytes();
-        }
-        Ok(())
+    let (vision_at, vision_end, vision_layout, vision_hashes) = builder.tensors(&vision, |t| (t.canonical.as_str(), t.bytes()), |_, t, hashing| {
+        let (source, n) = crate::inkling2_vision::write(hashing, &reader, t)?;
+        inexact += n;
+        Ok(source)
     })?;
 
     let mut md = Metadata::default();
@@ -622,14 +595,11 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         weight_bytes += t.bytes;
     }
     let n = md.tensors.len() as u32;
-    let component = |id, kind, required, name: &str, offset, size, first, count, weight, hash| Component {
-        id, kind, required, name: name.into(), payload_offset: offset, payload_size: size, alignment: 4096, weight_bytes: weight,
-        memory: None, first_tensor: first, tensor_count: count, depends_on: None, composite: [0; 16], bytes_hash: hash };
-    md.components.push(component(1, kind::TEXT, true, "texto", text_at, text_size, 0, n, weight_bytes, [0; 16]));
-    md.components.push(component(2, kind::TOKENIZER, true, "tokenizer HTF3", tok_at, tokenizer.len() as u64, n, 0, 0, tok_hash));
-    md.components.push(component(3, kind::CONFIG, true, "configuración TNIH", cfg_at, config.len() as u64, n, 0, 0, cfg_hash));
+    md.components.push(Component::new(1, kind::TEXT, true, "texto", text_at, text_size, 0, n, weight_bytes, [0; 16]));
+    md.components.push(Component::new(2, kind::TOKENIZER, true, "tokenizer HTF3", tok_at, tokenizer.len() as u64, n, 0, 0, tok_hash));
+    md.components.push(Component::new(3, kind::CONFIG, true, "configuración TNIH", cfg_at, config.len() as u64, n, 0, 0, cfg_hash));
     if let (Some((at, hash)), Some(bytes)) = (tpl, &template) {
-        md.components.push(component(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
+        md.components.push(Component::new(4, kind::TEMPLATE, false, "chat_template.jinja", at, bytes.len() as u64, n, 0, 0, hash));
     }
     let mut vision_bytes = 0;
     for (i, t) in vision.iter().enumerate() {
@@ -639,7 +609,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             source: t.sources[0].clone(), source_hash: vision_hashes[i].1 });
         vision_bytes += t.bytes();
     }
-    let mut tower = component(5, kind::VISION, false, "visión Inkling 2", vision_at, vision_end, n, vision.len() as u32,
+    let mut tower = Component::new(5, kind::VISION, false, "visión Inkling 2", vision_at, vision_end, n, vision.len() as u32,
         vision_bytes, [0; 16]);
     tower.depends_on = Some(1);
     md.components.push(tower);
@@ -666,9 +636,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let identity = md.identity();
-    md.provenance.push(Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
-        version: env!("CARGO_PKG_VERSION").into(), commit: o.commit.into(), input: [0; 16], output: identity,
-        calibration: String::new(), touched: vec![], params: vec![
+    md.provenance.push(Step::convert(o.commit, identity, vec![
             Property { key: "family".into(), value: Value::Str("inkling2".into()) },
             Property { key: "profile".into(), value: Value::Str(o.levels.describe()) },
             Property { key: "experts".into(), value: Value::Str(if o.levels.experts == "original" {
@@ -676,13 +644,10 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
             Property { key: "base_id".into(), value: Value::Str(base_id) },
             Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
-        ] });
+        ]));
     builder.finish(md)?;
 
-    let opened = open(o.out)?;
-    ensure!(opened.header.identity == identity, "identidad distinta al reabrir");
-    let bad = verify_tensors(o.out, &opened.metadata)?;
-    ensure!(bad.is_empty(), "tensores que no cuadran: {bad:?}");
+    reopen_verified(o.out, identity)?;
     Ok(identity)
 }
 

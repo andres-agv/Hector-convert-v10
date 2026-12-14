@@ -16,7 +16,7 @@
 //! | `backbone.layers.N.mlp.c_fc`, `c_proj` | `vision.layerN.mlp.fc1`, `fc2` | |
 //! | `proj_in.weight`, `proj_out.weight` | `vision.merger.proj_in.weight`, `vision.merger.proj_out.weight` | sin sesgo |
 use crate::metadata::Value;
-use crate::qwen35::Hashing;
+use crate::file::Hashing;
 use crate::SafetensorReader;
 use anyhow::{ensure, Context, Result};
 use half::f16;
