@@ -38,9 +38,6 @@ enum Command {
         #[arg(long)] out: PathBuf,
         /// Denso: añade la torre visual en el mismo fichero, como componente opcional.
         #[arg(long)] vision: bool,
-        /// Qwen4: guarda también la capa MTP (`mtp.*`, ~0,5 GB), la que propone tokens para la
-        /// decodificación especulativa. Sin esto se deja fuera.
-        #[arg(long)] mtp: bool,
         /// Denso: MLP y tabla PLE en HQ44 (unos 5 GB el E4B); si no, todo en HQ8 («q8»).
         #[arg(long)] compacto: bool,
         /// Denso: formato de la tabla PLE aparte del perfil: hq44, hq52 o hq8.
@@ -162,12 +159,8 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Convert { model, out, vision, mtp, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, lora, pasos, bloques, commit, threads } => {
+        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, lora, pasos, bloques, commit, threads } => {
             rayon_threads(threads)?;
-            if mtp {
-                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json"))?)?;
-                anyhow::ensure!(config["model_type"] == "qwen4_moe", "--mtp es del Qwen4");
-            }
             if helios_convert_v10::qimage2512::is_qimage2512(&model) {
                 // Qwen-Image-2512 con su LoRA Lightning: escalones por --escalones (text, dit, io).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
@@ -255,7 +248,7 @@ fn main() -> Result<()> {
                     None => helios_convert_v10::qwen35::Levels::fp16(),
                 };
                 let identity = helios_convert_v10::qwen35::convert(&helios_convert_v10::qwen35::Options {
-                    model: &model, out: &out, commit: &commit, levels, vision, mtp, importance: importance.as_deref(),
+                    model: &model, out: &out, commit: &commit, levels, vision, importance: importance.as_deref(),
                     experts_down_hq52: &down_hq52 })?;
                 println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 return Ok(());

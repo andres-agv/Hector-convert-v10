@@ -901,22 +901,3 @@ Propiedades: `layer_types` (todo `a`), `attn_output_gate`, `moe_experts`, `moe_t
 el de Qwen (0), que parte los números cifra a cifra: decodificaban igual, pero el modelo recibía los
 números troceados como nunca los vio y en HumanEval leía «fib(8) → 2» donde el enunciado ponía 21. Se
 reconvirtieron; con el tipo 3, los ids son los de transformers en los 170 textos probados.
-
-## 25. La capa MTP del Qwen4 (2026-12-14)
-
-`hnf10 convert --mtp` (solo Qwen4) guarda los 31 tensores `mtp.*` del checkpoint (859 M de
-parámetros; la versión del 2026-12-07) en el mismo componente de texto, con nombres `mtp.<pieza>`
-(`map_mtp` en `src/qwen35.rs`), capa -1 en los metadatos:
-
-| checkpoint | canónico |
-|---|---|
-| `mtp.fc_hidden`, `mtp.fc_embedding` | `mtp.fc_hidden`, `mtp.fc_embedding` (FP16) |
-| `mtp.pre_fc_norm_hidden`, `mtp.pre_fc_norm_embedding` | `mtp.norm_hidden`, `mtp.norm_embedding` (1 + peso) |
-| `mtp.layers.0.<pieza>` | `mtp.<la misma pieza que en una capa de atención>` (`mtp.attn.*`, `mtp.moe.*`, `mtp.hc_attn.*`…) |
-| `mtp.hyper_connection_mixer.*` | `mtp.hc_out.*` |
-
-No van como `layerN.`: para el motor no es una capa más del modelo (no la cuenta ni la reparte), y sus
-expertos no entran en la caché de expertos. Escalones: los de su grupo (`attn`, `experts`, `mlp`); lo
-demás, FP16. La importancia se calcula pasando el modelo, que no pasa por el MTP: sus matrices van sin
-calibrar. Cómo se usa: Hector-engine-v1.1, `tools/qwen4/qwen4_mtp_ref.py` (montaje como en vLLM).
-
