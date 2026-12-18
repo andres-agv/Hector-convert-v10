@@ -325,6 +325,8 @@ impl Metadata {
             "int8" => Some(elements),
             "hq44" => block(152),
             "hq31_g16" => block(crate::hqs::g16::BLOCK as u64),
+            // 4 bits simétricos en grupos de 32 (hqs/vx3.rs); el motor lo lee con el GEMV de hqs_v3.
+            "hq43_g32" => block(136),
             "hq52" => block(184),
             "hq62" => block(264),
             "hq8" => block(272),

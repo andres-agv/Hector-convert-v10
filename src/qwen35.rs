@@ -116,7 +116,8 @@ impl Levels {
 
     /// `grupo=escalón` separados por comas, sobre una base en FP16. Grupos: `emb`, `head`,
     /// `attn`, `lin`, `mlp`, `mlp_down` (solo `mlp.down`, pisa a `mlp`), `experts`, `ple` y `todo`.
-    /// Escalones: `fp16`, `hq8`, `hq52`, `hq44` y `hq31_g16` (3 bits, para tarjetas de 6 GB). Los expertos admiten `fp16`, `hq44` o `hq31_g16`, que es lo que lee el MoE del motor
+    /// Escalones: `fp16`, `hq8`, `hq52`, `hq44`, `hq43_g32` (4,25 bits, simétrico, sin importancia) y
+    /// `hq31_g16` (3 bits, para tarjetas de 6 GB). Los expertos admiten `fp16`, `hq44` o `hq31_g16`, que es lo que lee el MoE del motor
     /// (`hq31_g16` desde el 2026-12-12).
     /// La tabla de n-gramas (`ple`, Qwen4) va aparte: `fp16`, `q8` o `iq4nl`, por bloques de
     /// 32 para que cada fila se lea sola; `todo` no la toca.
@@ -136,7 +137,8 @@ impl Levels {
                 "fp16" => "fp16", "hq8" | "hq8k" => "hq8", "hq52" | "hq52k" => "hq52",
                 "hq44" | "hq44k" => crate::hqs::v4::DTYPE,
                 "hq31_g16" => crate::hqs::g16::DTYPE,
-                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52, hq44 o hq31_g16)"),
+                "hq43_g32" => HQ43_G32,
+                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52, hq44, hq43_g32 o hq31_g16)"),
             };
             match group {
                 "emb" => levels.emb = level, "head" => levels.head = level, "attn" => levels.attn = level,
@@ -184,12 +186,18 @@ impl Levels {
     }
 }
 
+/// 4 bits simétricos en grupos de 32 con escala de 5 bits: 136 B por 256 pesos (4,25 bits). El
+/// motor lo lee con el GEMV de hqs_v3. El códec (hqs/vx3.rs) no usa la importancia.
+const HQ43_G32: &str = "hq43_g32";
+fn hq43_g32() -> crate::hqs::vx3::Format { crate::hqs::vx3::Format::new(4, 32).unwrap() }
+
 pub(crate) fn stored_bytes(dtype: &str, elements: u64) -> u64 {
     match dtype {
         "hq8" => crate::hqs::hq8_size(elements as usize) as u64,
         "hq52" => crate::hqs::hq52_size(elements as usize) as u64,
         "hq44" => elements / 256 * 152,
         "hq31_g16" => crate::hqs::g16::size(elements as usize) as u64,
+        HQ43_G32 => elements.div_ceil(256) * hq43_g32().block_bytes() as u64,
         "q8_b32" | "iq4nl_b32" => crate::hqs::b32::size(dtype, elements as usize).unwrap() as u64,
         _ => elements * 2,
     }
@@ -476,6 +484,7 @@ pub(crate) fn emit(w: &mut dyn Write, t: &Planned, raw: &[u8], dtype: &str, imp:
                 "q8_b32" | "iq4nl_b32" => w.write_all(&crate::hqs::b32::quantize(t.dtype, &values))?,
                 "hq31_g16" if imp.is_empty() => w.write_all(&crate::hqs::g16::quantize(&values))?,
                 "hq31_g16" => w.write_all(&crate::hqs::g16::quantize_weighted(&values, row, imp)?)?,
+                HQ43_G32 => w.write_all(&hq43_g32().quantize(&values)?)?,
                 // Sin calibrar (`imp` vacía), importancia 1 en todas las columnas.
                 _ => w.write_all(&crate::hqs::v4::quantize(&values, row, imp)?)?,
             }
