@@ -98,94 +98,8 @@ fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
     Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// El escalón de cada grupo de matrices. Los nombres son los dtype del HNF.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Levels {
-    pub emb: &'static str, pub head: &'static str, pub attn: &'static str,
-    pub lin: &'static str, pub mlp: &'static str, pub experts: &'static str,
-    /// `mlp.down` aparte del resto de la MLP (grupo `mlp_down`); `None`: el de la MLP.
-    pub mlp_down: Option<&'static str>,
-    /// La tabla de n-gramas del Qwen4: fp16, o por bloques de 32 (q8 o iq4nl).
-    pub ple: &'static str,
-}
-
-impl Levels {
-    pub fn fp16() -> Self {
-        Levels { emb: "fp16", head: "fp16", attn: "fp16", lin: "fp16", mlp: "fp16", experts: "fp16", mlp_down: None, ple: "fp16" }
-    }
-
-    /// `grupo=escalón` separados por comas, sobre una base en FP16. Grupos: `emb`, `head`,
-    /// `attn`, `lin`, `mlp`, `mlp_down` (solo `mlp.down`, pisa a `mlp`), `experts`, `ple` y `todo`.
-    /// Escalones: `fp16`, `hq8`, `hq52`, `hq44`, `hq43_g32` y `hq33_g32` (4,25 y 3,25 bits, simétricos, sin
-    /// importancia) y
-    /// `hq31_g16` (3 bits, para tarjetas de 6 GB). Los expertos admiten `fp16`, `hq44` o `hq31_g16`, que es lo que lee el MoE del motor
-    /// (`hq31_g16` desde el 2026-12-12).
-    /// La tabla de n-gramas (`ple`, Qwen4) va aparte: `fp16`, `q8` o `iq4nl`, por bloques de
-    /// 32 para que cada fila se lea sola; `todo` no la toca.
-    pub fn parse(spec: &str) -> Result<Self> {
-        let mut levels = Levels::fp16();
-        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (group, level) = part.split_once('=').with_context(|| format!("«{part}»: se espera grupo=escalón"))?;
-            if group == "ple" {
-                levels.ple = match level {
-                    "fp16" => "fp16", "q8" | "q8_b32" => crate::hqs::b32::Q8_B32,
-                    "iq4nl" | "iq4nl_b32" => crate::hqs::b32::IQ4NL_B32,
-                    other => bail!("la tabla de n-gramas va en fp16, q8 o iq4nl, no en {other}"),
-                };
-                continue;
-            }
-            let level = match level {
-                "fp16" => "fp16", "hq8" | "hq8k" => "hq8", "hq52" | "hq52k" => "hq52",
-                "hq44" | "hq44k" => crate::hqs::v4::DTYPE,
-                "hq31_g16" => crate::hqs::g16::DTYPE,
-                "hq43_g32" => "hq43_g32", "hq33_g32" => "hq33_g32",
-                other => bail!("escalón desconocido: {other} (fp16, hq8, hq52, hq44, hq43_g32, hq33_g32 o hq31_g16)"),
-            };
-            match group {
-                "emb" => levels.emb = level, "head" => levels.head = level, "attn" => levels.attn = level,
-                "lin" => levels.lin = level, "mlp" => levels.mlp = level, "experts" => levels.experts = level,
-                "mlp_down" => levels.mlp_down = Some(level),
-                "todo" => {
-                    levels = Levels { emb: level, head: level, attn: level, lin: level, mlp: level, ..levels };
-                }
-                other => bail!("grupo desconocido: {other} (emb, head, attn, lin, mlp, mlp_down, experts, ple o todo)"),
-            }
-        }
-        ensure!(levels.experts == "fp16" || levels.experts == crate::hqs::v4::DTYPE || levels.experts == crate::hqs::g16::DTYPE,
-            "los expertos van en fp16, hq44 o hq31_g16: el MoE del motor no lee otro escalón");
-        Ok(levels)
-    }
-
-    pub fn describe(&self) -> String {
-        let down = self.mlp_down.map(|d| format!(",mlp_down={d}")).unwrap_or_default();
-        format!("emb={},head={},attn={},lin={},mlp={}{down},experts={},ple={}", self.emb, self.head, self.attn, self.lin, self.mlp,
-            self.experts, self.ple)
-    }
-
-    /// El escalón de un tensor por su nombre canónico (sin el prefijo `text.`).
-    pub(crate) fn of(&self, canonical: &str, shape: &[usize]) -> Result<&'static str> {
-        let part = canonical.rsplit_once('.').map_or(canonical, |(head, _)| head);
-        let part = part.split_once('.').filter(|(first, _)| first.starts_with("layer")).map_or(part, |(_, rest)| rest);
-        let level = match part {
-            "token_embedding" => self.emb,
-            "lm_head" => self.head,
-            "attn.q_proj" | "attn.k_proj" | "attn.v_proj" | "attn.o_proj" => self.attn,
-            "lin.qkv" | "lin.z" | "lin.out" => self.lin,
-            "mlp.down" => self.mlp_down.unwrap_or(self.mlp),
-            "mlp.gate" | "mlp.up" => self.mlp,
-            "moe.experts.gate_up" | "moe.experts.down" => self.experts,
-            "ple.ngram_table" => {
-                ensure!(self.ple == "fp16" || (shape.len() == 2 && shape[1] % crate::hqs::b32::BLOCK == 0),
-                    "{canonical}: {} pide filas de un múltiplo de 32 y tiene {:?}", self.ple, shape);
-                return Ok(self.ple);
-            }
-            _ => "fp16",
-        };
-        ensure!(level == "fp16" || (shape.len() >= 2 && shape.last().map_or(false, |&c| c % 256 == 0)),
-            "{canonical}: {level} pide filas de un múltiplo de 256 columnas y tiene {:?}", shape);
-        Ok(level)
-    }
-}
+mod levels;
+pub use levels::Levels;
 
 /// Escalones x.3 (hqs/vx3.rs): simétricos, grupos de 32 con escala de 5 bits, sin importancia.
 /// hq43_g32 son 136 B por 256 pesos (4,25 bits) y hq33_g32 104 B (3,25 bits).
@@ -929,29 +843,6 @@ mod tests {
         assert_eq!(at("experts.gate_up_proj"), "layer2.moe.experts.gate_up.weight");
         assert_eq!(at("experts.down_proj"), "layer2.moe.experts.down.weight");
         assert_eq!(map_tensor("lm_head.weight").unwrap().canonical, "lm_head.weight");
-    }
-
-    #[test]
-    fn each_group_takes_its_own_level_and_small_tensors_stay_in_fp16() {
-        let levels = Levels::parse("todo=hq8,mlp=hq44,experts=hq44,head=hq52").unwrap();
-        let of = |name: &str, shape: &[usize]| levels.of(name, shape).unwrap();
-        assert_eq!(of("token_embedding.weight", &[1000, 1024]), "hq8");
-        assert_eq!(of("lm_head.weight", &[1000, 1024]), "hq52");
-        assert_eq!(of("layer3.attn.q_proj.weight", &[4096, 1024]), "hq8");
-        assert_eq!(of("layer0.lin.qkv.weight", &[6144, 1024]), "hq8");
-        assert_eq!(of("layer0.mlp.down.weight", &[1024, 3584]), crate::hqs::v4::DTYPE);
-        assert_eq!(of("layer0.moe.experts.down.weight", &[256, 2048, 512]), crate::hqs::v4::DTYPE);
-        for name in ["layer0.lin.a.weight", "layer0.lin.b.weight", "layer0.lin.conv.weight", "layer0.lin.a_log",
-            "layer0.lin.norm.weight", "layer0.moe.router.weight", "layer0.moe.shared_gate.weight", "final_norm.weight"] {
-            assert_eq!(of(name, &[16, 1024]), "fp16", "{name}");
-        }
-        assert_eq!(Levels::parse("").unwrap(), Levels::fp16());
-        // «todo» no arrastra a los expertos: solo admiten fp16, hq44 o hq31_g16.
-        assert_eq!(Levels::parse("todo=hq8").unwrap().experts, "fp16");
-        assert!(Levels::parse("experts=hq8").is_err() && Levels::parse("experts=hq52").is_err());
-        assert_eq!(Levels::parse("experts=hq31_g16").unwrap().experts, crate::hqs::g16::DTYPE);
-        assert!(Levels::parse("mlp=q4").is_err() && Levels::parse("cosa=hq8").is_err());
-        assert!(levels.of("layer0.mlp.down.weight", &[1024, 1000]).is_err());
     }
 
     #[test]
