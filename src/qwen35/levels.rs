@@ -15,6 +15,8 @@ pub struct Levels {
     pub experts_layers: Vec<(usize, usize, &'static str)>,
     /// La tabla de n-gramas del Qwen4: fp16, o por bloques de 32 (q8 o iq4nl).
     pub ple: &'static str,
+    /// `down` y `up` de los mezcladores del Qwen4 (`hc_*`): fp16 o hq8.
+    pub mixers: &'static str,
 }
 
 /// Lo que lee el MoE del motor.
@@ -25,7 +27,7 @@ fn expert_level_ok(level: &str) -> bool {
 impl Levels {
     pub fn fp16() -> Self {
         Levels { emb: "fp16", head: "fp16", attn: "fp16", lin: "fp16", mlp: "fp16", experts: "fp16", mlp_down: None,
-            experts_down: None, experts_layers: Vec::new(), ple: "fp16" }
+            experts_down: None, experts_layers: Vec::new(), ple: "fp16", mixers: "fp16" }
     }
 
     /// `grupo=escalón` separados por comas, sobre una base en FP16. Grupos: `emb`, `head`,
@@ -37,7 +39,8 @@ impl Levels {
     /// o `hq31_g16`, que es lo que lee el MoE del motor (`hq31_g16` desde el 2026-12-12); gate_up y
     /// down se leen cada uno con su formato, y puede cambiar de una capa a otra.
     /// La tabla de n-gramas (`ple`, Qwen4) va aparte: `fp16`, `q8` o `iq4nl`, por bloques de
-    /// 32 para que cada fila se lea sola; `todo` no la toca.
+    /// 32 para que cada fila se lea sola; `todo` no la toca. Tampoco toca los mezcladores del Qwen4
+    /// (`mixers`, el `down` y el `up` de sus hyper-connections): `fp16` o `hq8`.
     pub fn parse(spec: &str) -> Result<Self> {
         let mut levels = Levels::fp16();
         for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -47,6 +50,13 @@ impl Levels {
                     "fp16" => "fp16", "q8" | "q8_b32" => crate::hqs::b32::Q8_B32,
                     "iq4nl" | "iq4nl_b32" => crate::hqs::b32::IQ4NL_B32,
                     other => bail!("la tabla de n-gramas va en fp16, q8 o iq4nl, no en {other}"),
+                };
+                continue;
+            }
+            if group == "mixers" {
+                levels.mixers = match level {
+                    "fp16" => "fp16", "hq8" => "hq8",
+                    other => bail!("los mezcladores van en fp16 o hq8, no en {other}"),
                 };
                 continue;
             }
@@ -74,7 +84,7 @@ impl Levels {
                     levels = Levels { emb: level, head: level, attn: level, lin: level, mlp: level, ..levels };
                 }
                 other => bail!("grupo desconocido: {other} (emb, head, attn, lin, mlp, mlp_down, experts, experts_down, \
-                    experts@A-B, ple o todo)"),
+                    experts@A-B, ple, mixers o todo)"),
             }
         }
         let expert_levels = std::iter::once(levels.experts).chain(levels.experts_down)
@@ -94,7 +104,8 @@ impl Levels {
         if let Some(d) = self.experts_down {
             experts += &format!(",experts_down={d}");
         }
-        format!("emb={},head={},attn={},lin={},mlp={}{down},experts={experts},ple={}", self.emb, self.head, self.attn,
+        let mixers = if self.mixers == "fp16" { String::new() } else { format!(",mixers={}", self.mixers) };
+        format!("emb={},head={},attn={},lin={},mlp={}{down},experts={experts},ple={}{mixers}", self.emb, self.head, self.attn,
             self.lin, self.mlp, self.ple)
     }
 
@@ -120,6 +131,7 @@ impl Levels {
             "lin.qkv" | "lin.z" | "lin.out" => self.lin,
             "mlp.down" => self.mlp_down.unwrap_or(self.mlp),
             "mlp.gate" | "mlp.up" => self.mlp,
+            "hc_attn.down" | "hc_attn.up" | "hc_mlp.down" | "hc_mlp.up" | "hc_out.down" | "hc_out.up" => self.mixers,
             "moe.experts.gate_up" => self.expert_level(layer, false),
             "moe.experts.down" => self.expert_level(layer, true),
             "ple.ngram_table" => {
@@ -160,6 +172,21 @@ mod tests {
         assert_eq!(Levels::parse("experts=hq31_g16").unwrap().experts, crate::hqs::g16::DTYPE);
         assert!(Levels::parse("mlp=q4").is_err() && Levels::parse("cosa=hq8").is_err());
         assert!(levels.of("layer0.mlp.down.weight", &[1024, 1000]).is_err());
+    }
+
+    #[test]
+    fn mixers_have_their_own_level_and_todo_leaves_them_alone() {
+        let shape = [256, 8192];
+        let levels = Levels::parse("todo=hq8,mixers=hq8").unwrap();
+        for name in ["layer0.hc_attn.down.weight", "layer39.hc_mlp.up.weight", "hc_out.down.weight", "hc_out.up.weight"] {
+            assert_eq!(levels.of(name, &shape).unwrap(), "hq8", "{name}");
+            assert_eq!(Levels::parse("todo=hq8").unwrap().of(name, &shape).unwrap(), "fp16", "{name}");
+        }
+        for name in ["layer0.hc_attn.norm.weight", "layer0.hc_mlp.inject.weight", "hc_out.norm.weight"] {
+            assert_eq!(levels.of(name, &shape).unwrap(), "fp16", "{name}");
+        }
+        assert!(levels.describe().ends_with(",mixers=hq8") && !Levels::fp16().describe().contains("mixers"));
+        assert!(Levels::parse("mixers=hq44").is_err());
     }
 
     #[test]

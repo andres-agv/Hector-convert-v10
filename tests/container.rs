@@ -261,3 +261,67 @@ fn seal_checks_resources_and_index_checks_geometry() {
     logical.tensors[0].logical_last = 99;
     assert!(logical.validate(offset).unwrap_err().to_string().contains("lógicas"));
 }
+
+/// `requantize` cambia solo los mezcladores en FP16: lo demás, incluidos los recursos, sale igual.
+#[test]
+fn requantize_changes_only_the_fp16_mixers() {
+    use helios_convert_v10::{format::xxh3_128, hqs::hq8::quantize_hq8, requantize::requantize};
+    let (from, to) = (temp("mezcladores"), temp("mezcladores-hq8"));
+    let values: Vec<f32> = (0..2 * 512).map(|i| half::f16::from_f32((i as f32 * 0.37).sin() * 0.03).to_f32()).collect();
+    let mixer: Vec<u8> = values.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+    let quantized: Vec<u8> = (0..272u32).map(|i| (i * 5) as u8).collect();
+    let norm: Vec<u8> = (0..1024u32).map(|i| (i * 3) as u8).collect();
+    let vision: Vec<u8> = (0..1024u32).map(|i| (i * 11) as u8).collect();
+    let template = b"plantilla".to_vec();
+    // (nombre, dtype, forma, bytes, offset dentro del payload)
+    let text = [("text.layer0.hc_attn.down.weight", "fp16", vec![2, 512], &mixer, 0),
+        ("text.layer0.hc_attn.norm.weight", "fp16", vec![512], &norm, 4096),
+        ("text.layer0.mlp.down.weight", "hq8", vec![1, 256], &quantized, 8192)];
+    let mut b = Builder::create(&from).unwrap();
+    let (at, _) = b.payload(8192 + 272, 4096, |w| {
+        w.write_all(&mixer)?; w.write_all(&vec![0; 4096 - mixer.len()])?;
+        w.write_all(&norm)?; w.write_all(&vec![0; 4096 - norm.len()])?;
+        w.write_all(&quantized)?; Ok(())
+    }).unwrap();
+    let (template_at, template_hash) = b.payload(template.len() as u64, 4096, |w| { w.write_all(&template)?; Ok(()) }).unwrap();
+    let (vision_at, _) = b.payload(1024, 4096, |w| { w.write_all(&vision)?; Ok(()) }).unwrap();
+    let tensor = |name: &str, component, dtype: &str, shape: Vec<u64>, bytes: &[u8], offset| Tensor { name: name.into(), component,
+        layer: 0, dtype: dtype.into(), logical_last: *shape.last().unwrap(), shape, offset, size: bytes.len() as u64, experts: 0,
+        hash: xxh3_128(bytes), source: name.into(), source_hash: 1 };
+    let mut md = Metadata::default();
+    for (name, dtype, shape, bytes, offset) in &text { md.tensors.push(tensor(name, 1, dtype, shape.clone(), bytes, at + offset)); }
+    md.tensors.push(tensor("vision.layer0.up.weight", 3, "fp16", vec![2, 256], &vision, vision_at));
+    md.components.push(component(1, kind::TEXT, "texto", at, 8192 + 272, 0, 3, [0; 16]));
+    md.components.push(component(2, kind::TEMPLATE, "plantilla", template_at, template.len() as u64, 3, 0, template_hash));
+    md.components.push(component(3, kind::VISION, "visión", vision_at, 1024, 3, 1, [0; 16]));
+    md.properties.push((1, Property { key: "hc_count".into(), value: Value::Int(4) }));
+    b.finish(md).unwrap();
+    let before = open(&from).unwrap();
+
+    let report = requantize(&from, &to, "mixers=hq8", "").unwrap();
+    assert_eq!((report.changed, report.saved), (1, 2048 - 4 * 272));
+    let after = open(&to).unwrap();
+    assert!(verify_tensors(&to, &after.metadata).unwrap().is_empty());
+    let mut bytes = vec![0u8; 4 * 272];
+    let t = &after.metadata.tensors[0];
+    assert_eq!((t.dtype.as_str(), t.size), ("hq8", 4 * 272));
+    std::fs::File::open(&to).unwrap().read_exact_at(&mut bytes, t.offset).unwrap();
+    assert_eq!(bytes, quantize_hq8(&values));
+    for (old, new) in before.metadata.tensors.iter().zip(&after.metadata.tensors).skip(1) {
+        assert_eq!((&old.name, &old.dtype, &old.shape, old.hash), (&new.name, &new.dtype, &new.shape, new.hash));
+    }
+    assert_eq!(before.metadata.properties, after.metadata.properties);
+    assert_eq!(before.metadata.components[1].bytes_hash, after.metadata.components[1].bytes_hash);
+    assert_eq!(after.metadata.components[0].weight_bytes, before.metadata.components[0].weight_bytes - report.saved);
+    let last = after.metadata.provenance.last().unwrap();
+    assert_eq!((last.kind, last.input, last.output), (step::REQUANTIZE, before.header.identity, after.header.identity));
+
+    // Otra vez no hay nada que cambiar, y no queda un fichero a medias.
+    let again = temp("mezcladores-otra");
+    assert!(requantize(&to, &again, "mixers=hq8", "").is_err());
+    assert!(!again.exists() && !again.with_extension("part").exists());
+    // Un tensor dañado en el origen no se copia en silencio.
+    OpenOptions::new().write(true).open(&from).unwrap().write_all_at(&[0xEE], before.metadata.tensors[2].offset + 5).unwrap();
+    let error = requantize(&from, &again, "mixers=hq8", "").err().expect("un origen dañado debe rechazarse");
+    assert!(error.to_string().contains("no cumplen su hash") && !again.with_extension("part").exists());
+}

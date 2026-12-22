@@ -67,7 +67,7 @@ enum Command {
         /// Qwen3.5 y Qwen4: escalón por grupo de matrices, `grupo=escalón` separados por comas.
         /// Grupos emb, head, attn, lin, mlp, mlp_down, experts y todo; escalones fp16, hq8, hq52,
         /// hq44 y hq31_g16.
-        /// En el Qwen4, `ple` es la tabla de n-gramas: fp16, q8 o iq4nl. Sin esto, todo en
+        /// En el Qwen4, `ple` es la tabla de n-gramas (fp16, q8 o iq4nl) y `mixers` los mezcladores (fp16 o hq8). Sin esto, todo en
         /// FP16. Ejemplo: `todo=hq8,experts=hq44,ple=iq4nl`. En FLUX.2 los grupos son text
         /// (codificador), dit (bloques del DiT), io (el resto del DiT) y todo.
         #[arg(long)] escalones: Option<String>,
@@ -80,6 +80,15 @@ enum Command {
         #[arg(long)] bloques: Option<usize>,
         #[arg(long, default_value = "")] commit: String,
         #[arg(long, default_value_t = 10)] threads: usize,
+    },
+    /// Copia un HNFv10 pasando a HQ8 matrices que lleva en FP16; lo ya cuantizado no cambia.
+    /// No necesita el checkpoint y conserva los pesos refinados.
+    Requantize {
+        #[arg(long)] from: PathBuf,
+        #[arg(long)] to: PathBuf,
+        /// Qué grupos pasan a HQ8, como en `convert`. Ejemplo: `mixers=hq8` (los mezcladores del Qwen4).
+        #[arg(long)] escalones: String,
+        #[arg(long, default_value = "")] commit: String,
     },
     /// Copia un HNFv10 y deja la copia «en curso» para que una herramienta modifique pesos.
     BeginEdit {
@@ -339,6 +348,10 @@ fn main() -> Result<()> {
             let identity = helios_convert_v10::convert::convert(&helios_convert_v10::convert::Options {
                 model: &model, out: &out, dense, importance: importance.as_deref(), commit: &commit, batch_rows: 128, down_hq52 })?;
             println!("listo: {}, identidad {}", out.display(), hex(&identity));
+        }
+        Command::Requantize { from, to, escalones, commit } => {
+            let r = helios_convert_v10::requantize::requantize(&from, &to, &escalones, &commit)?;
+            println!("listo: {} ({} tensores a HQ8, {} bytes menos), identidad {}", to.display(), r.changed, r.saved, hex(&r.identity));
         }
         Command::BeginEdit { from, to, tool, touch } => {
             let n = edit::begin_edit(&from, &to, &tool, &touch, step::REFINE)?;

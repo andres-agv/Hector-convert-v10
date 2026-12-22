@@ -50,7 +50,8 @@
 //! de 128 en el 35B) va en su propio escalón, `ple=`, por bloques de 32. Los enteros de 64 bits del
 //! hash (multiplicadores, tamaños y desplazamientos de las cabezas) van como propiedades
 //! (`ple_layer_multipliers`…), igual que `hc_count`, `ple_*`, `indexer_*` y
-//! `linear_output_gate`. Todo lo demás nuevo se queda en FP16.
+//! `linear_output_gate`. El `down` y el `up` de los mezcladores tienen su escalón (`mixers=`, fp16 o
+//! hq8). Todo lo demás nuevo se queda en FP16.
 use crate::file::{open, verify_tensors, Builder};
 use crate::format::align_up;
 use crate::hints::binary::build_execution_hints_binary;

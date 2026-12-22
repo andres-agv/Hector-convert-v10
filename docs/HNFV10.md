@@ -158,7 +158,8 @@ componente puede declarar una cota fija calculada en el máximo admitido.
 
 Lista ordenada de pasos. Cada paso:
 
-- tipo: convertir, capturar importancia, refinar, sellar, migrar, añadir componente (6);
+- tipo: convertir, capturar importancia, refinar, sellar, migrar, añadir componente (6),
+  recuantizar (7);
 - estado: completo, en curso o cancelado;
 - herramienta, versión y commit;
 - identidad de entrada y de salida;
@@ -901,3 +902,28 @@ Propiedades: `layer_types` (todo `a`), `attn_output_gate`, `moe_experts`, `moe_t
 el de Qwen (0), que parte los números cifra a cifra: decodificaban igual, pero el modelo recibía los
 números troceados como nunca los vio y en HumanEval leía «fib(8) → 2» donde el enunciado ponía 21. Se
 reconvirtieron; con el tipo 3, los ids son los de transformers en los 170 textos probados.
+
+## 25. Recuantizar un HNF ya convertido: los mezcladores del Qwen4 (2026-12-22)
+
+`hnf10 requantize --from A --to B --escalones mixers=hq8` copia un HNF y pasa a HQ8 las matrices de texto que
+lleva en FP16 y a las que esos escalones dan HQ8. No necesita el checkpoint. Lo ya cuantizado se copia byte a
+byte, comprobando su hash al leerlo, así que un modelo refinado conserva su refinado. Los tensores se vuelven a
+colocar, las propiedades y los recursos no cambian, y la procedencia gana un paso `recuantizar` con los tensores
+tocados. Escribe en `B.part` y solo lo renombra al terminar.
+
+El grupo `mixers` es el `down` y el `up` de los mezcladores de las hyper-connections del Qwen4
+(`hc_attn`, `hc_mlp` y `hc_out`): 162 matrices en el 35B, 680 MB en FP16 que se leen enteros en cada token. `todo`
+no lo toca. `norm` e `inject` siguen en FP16.
+
+Medido con el Qwen4 35B-A3B hq3, 318 MB menos (32,76 GB), con el motor 2026.12.21.1, que ya lo lee:
+
+| | mezcladores en FP16 | en HQ8 |
+|---|---|---|
+| RTX 4070 Ti (tok/s) | 80,6 | 87,1 |
+| RTX 2080 Ti | 58,7 | 63,4 |
+| las dos | 93,9 | 101,1 |
+| KL frente a la referencia FP32 | 0,0485 | 0,0502 |
+| mismo token que la referencia | 91,9 % | 92,2 % |
+
+Velocidad: ventana de 4.096, ocho preguntas de 200 tokens, media de dos rondas. Fidelidad: 2.044 puestos de texto
+forzado; las diferencias están dentro del ruido.

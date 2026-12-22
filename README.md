@@ -48,18 +48,26 @@ En las familias Qwen el formato se elige por grupos con `--escalones grupo=escal
 | `attn`, `lin`, `mlp` | atención, DeltaNet y MLP (o experto compartido) | ídem |
 | `experts` | expertos del MoE | `fp16`, `hq44` |
 | `ple` | tabla de n-gramas del Qwen4 | `fp16`, `q8`, `iq4nl` (bloques de 32) |
-| `todo` | todos menos `experts` y `ple` | |
+| `mixers` | mezcladores del Qwen4 (`down` y `up` de sus hyper-connections) | `fp16`, `hq8` |
+| `todo` | todos menos `experts`, `ple` y `mixers` | |
 
 Sin `--escalones`, todo en FP16. Con `--importance <dir>` lo que va en HQ44 o HQ52 se cuantiza
 con la importancia por columna de cada matriz, que captura `scripts/importancia.py` con transformers
 sobre unos textos de calibración (no los que se vayan a usar para evaluar). En el Qwen3.5 9B
 todo en HQ44 da de 2 a 4 puntos más de acierto con el mismo tamaño (docs/HNFV10.md §17).
 
-El Qwen4 35B-A3B en 34,7 GB:
+El Qwen4 35B-A3B en unos 34,4 GB:
 
 ```bash
 target/release/hnf10 convert --model Qwen4-35B-A3B/ --out qwen4-35b-a3b.v10.hnf \
-    --escalones todo=hq8,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
+    --escalones todo=hq8,mixers=hq8,head=hq44,experts=hq44,ple=iq4nl --vision --threads 14
+```
+
+Un HNF ya convertido puede pasar a HQ8 lo que lleva en FP16 sin el checkpoint. Lo demás se copia byte a
+byte, así que un modelo refinado conserva su refinado (docs/HNFV10.md §25):
+
+```bash
+target/release/hnf10 requantize --from qwen4.v10.hnf --to qwen4-mixers8.v10.hnf --escalones mixers=hq8
 ```
 
 En FLUX.2 los grupos son `text` (codificador), `dit` (bloques del DiT), `io` (el resto del DiT) y
@@ -124,7 +132,7 @@ target/release/hnf10 convert --model MiniCPM5-15B-A2.5B/ --out minicpm5-15b-a2.5
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
 `--attention`, `--attention-v`, `--mlp`, `--importance`, `--experts-down-hq52` (el `down` de los
 expertos del 26B en HQ52 en las capas que se digan), `--like` para repetir la receta de otro HNF); ver
-`hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `compare` y,
+`hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `requantize`, `compare` y,
 para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
 
 ## Añadir una familia

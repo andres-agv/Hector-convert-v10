@@ -7,6 +7,7 @@ pub mod metadata;
 pub mod file;
 pub mod pio;
 pub mod edit;
+pub mod requantize;
 pub mod migrate;
 pub mod convert;
 pub mod fixtures;
