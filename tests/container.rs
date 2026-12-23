@@ -325,3 +325,42 @@ fn requantize_changes_only_the_fp16_mixers() {
     let error = requantize(&from, &again, "mixers=hq8", "").err().expect("un origen dañado debe rechazarse");
     assert!(error.to_string().contains("no cumplen su hash") && !again.with_extension("part").exists());
 }
+
+#[test]
+fn sampling_is_written_in_place_and_leaves_the_weights_alone() {
+    use helios_convert_v10::sampling::{parse, set};
+    let path = temp("muestreo");
+    let mut before = sample(&path);
+    // Un modelo de texto lleva tokenizer: sin él se rechaza y el fichero no cambia.
+    let untouched = std::fs::read(&path).unwrap();
+    let general = parse("temperature=1.0,top_k=20,top_p=0.95").unwrap();
+    assert!(set(&path, Some(&general), None, "").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), untouched);
+    before.components.push(component(3, kind::TOKENIZER, "tokenizer", 0, 0, 2, 0, [0; 16]));
+    Session::begin(&path).unwrap().commit(before, State::Complete).unwrap();
+
+    let old = open(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(set(&path, Some(&general), Some(&parse("temperature=0.7").unwrap()), "").unwrap());
+    let new = open(&path).unwrap();
+    assert_eq!(new.metadata.tensors, old.metadata.tensors);
+    assert!(verify_tensors(&path, &new.metadata).unwrap().is_empty());
+    // Lo de antes sigue en su sitio: solo cambian las cabeceras y lo añadido al final.
+    assert_eq!(std::fs::read(&path).unwrap()[2 * HEADER_SIZE..bytes.len()], bytes[2 * HEADER_SIZE..]);
+    let get = |md: &Metadata, key: &str| md.properties.iter().filter(|(_, p)| p.key == key).map(|(c, p)| (*c, p.value.clone())).collect::<Vec<_>>();
+    assert_eq!(get(&new.metadata, "sampling_top_k"), [(2, Value::Int(20))]);
+    assert_eq!(get(&new.metadata, "sampling_no_thinking_temperature"), [(2, Value::Real(0.7))]);
+    assert_eq!(get(&new.metadata, "final_logit_softcapping").len(), 1);
+    let last = new.metadata.provenance.last().unwrap();
+    assert_eq!((last.kind, last.input, last.output), (step::SAMPLING, old.header.identity, new.header.identity));
+
+    // Repetirlo no escribe nada; cambiar lo general quita lo que ya no está y deja lo otro.
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(!set(&path, Some(&general), None, "").unwrap());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+    assert!(set(&path, Some(&parse("temperature=0.6").unwrap()), None, "").unwrap());
+    let last = open(&path).unwrap().metadata;
+    assert_eq!(get(&last, "sampling_temperature"), [(2, Value::Real(0.6))]);
+    assert!(get(&last, "sampling_top_k").is_empty());
+    assert_eq!(get(&last, "sampling_no_thinking_temperature").len(), 1);
+}

@@ -155,6 +155,7 @@ pub fn migrate(from: &Path, to: &Path, template: Option<&Path>, commit: &str) ->
     if let (Some(bytes), Some(path)) = (&template_bytes, template) {
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
         crate::chat::push(&mut md, 3, crate::chat::gemma4_marks(bytes, &crate::chat::tokenizer_config(dir)?)?);
+        crate::sampling::push(&mut md, 3, dir)?;
     }
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 

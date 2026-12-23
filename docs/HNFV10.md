@@ -159,7 +159,7 @@ componente puede declarar una cota fija calculada en el máximo admitido.
 Lista ordenada de pasos. Cada paso:
 
 - tipo: convertir, capturar importancia, refinar, sellar, migrar, añadir componente (6),
-  recuantizar (7);
+  recuantizar (7), escribir el muestreo (8);
 - estado: completo, en curso o cancelado;
 - herramienta, versión y commit;
 - identidad de entrada y de salida;
@@ -927,3 +927,32 @@ Medido con el Qwen4 35B-A3B hq3, 318 MB menos (32,76 GB), con el motor 2026.12.2
 
 Velocidad: ventana de 4.096, ocho preguntas de 200 tokens, media de dos rondas. Fidelidad: 2.044 puestos de texto
 forzado; las diferencias están dentro del ruido.
+
+## 26. El muestreo del fabricante (2026-12-23)
+
+Cómo quiere el fabricante que se elija cada token va en propiedades de la configuración, todas opcionales:
+
+| clave | tipo | qué es |
+|---|---|---|
+| `sampling_temperature` | real | temperatura |
+| `sampling_top_k` | entero | solo entre los K más probables |
+| `sampling_top_p` | real | de esos, los que suman esa probabilidad |
+| `sampling_min_p` | real | fuera los que no lleguen a esa parte del más probable |
+| `sampling_presence_penalty` | real | resta fija a lo ya escrito |
+| `sampling_repetition_penalty` | real | más de 1 frena lo ya escrito |
+
+Con el prefijo `sampling_no_thinking_` van las de los turnos **sin razonamiento**, cuando la ficha del modelo pide
+otras; la que falte ahí es la general. Una clave que falta quiere decir que el fabricante no la da: el motor pone la
+suya. Un motor anterior a estas claves abre el fichero y no las mira.
+
+`convert` toma las generales del `generation_config.json` del checkpoint en todas las familias de texto. No todas
+salen de ahí: el Qwen3.5 9B no trae ese fichero, y las de sin razonar solo están en la ficha de cada modelo. Para eso,
+y para los HNF ya convertidos:
+
+```
+hnf10 sampling modelo.hnf --model <checkpoint> --no-thinking temperature=0.7,top_p=0.8,top_k=20
+hnf10 sampling modelo.hnf --general temperature=1.0,top_p=0.95,top_k=20
+```
+
+Trabaja en el propio fichero: añade los metadatos al final y cambia de cabecera (§2), sin copiar ni leer los pesos, y
+deja un paso de procedencia. El SHA-256 del fichero y su tamaño cambian; los tensores, no.

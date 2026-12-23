@@ -129,6 +129,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     md.properties.push((3, Property { key: "final_logit_softcapping".into(), value: Value::Real(softcap) }));
     // Las marcas del chat, con las de imagen y audio, comprobadas contra la plantilla.
     if let Some(bytes) = &template { crate::chat::push(&mut md, 3, crate::chat::gemma4_marks(bytes, &crate::chat::tokenizer_config(o.model)?)?); }
+    crate::sampling::push(&mut md, 3, o.model)?;
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let mut params = vec![

@@ -768,6 +768,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     for (key, value) in properties {
         md.properties.push((3, Property { key: key.into(), value }));
     }
+    crate::sampling::push(&mut md, 3, o.model)?;
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let identity = md.identity();

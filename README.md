@@ -132,7 +132,8 @@ target/release/hnf10 convert --model MiniCPM5-15B-A2.5B/ --out minicpm5-15b-a2.5
 Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedding`,
 `--attention`, `--attention-v`, `--mlp`, `--importance`, `--experts-down-hq52` (el `down` de los
 expertos del 26B en HQ52 en las capas que se digan), `--like` para repetir la receta de otro HNF); ver
-`hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `requantize`, `compare` y,
+`hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `requantize`, `sampling` (escribe el
+muestreo del fabricante en un HNF ya convertido, sin tocar los pesos; docs/HNFV10.md §26), `compare` y,
 para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
 
 ## Añadir una familia
@@ -147,12 +148,14 @@ Lo que tiene que llevar la conversión de una familia nueva para que el HNF qued
 5. **Marcas del chat** (`chat_*`, `docs/HNFV10.md` §10) comprobadas contra la plantilla. Sin
    ellas el motor usa las de Qwen3.5. También la marca de imagen (`chat_image`) y, si hay, la de
    audio (`chat_audio`). Si el `tokenizer_config.json` las nombra (Gemma 4), salen de ahí.
-6. **Pruebas** del mapeo y del recuento, y la familia en la tabla de arriba.
+6. **Muestreo** del fabricante (`sampling_*`, §26): `sampling::push` toma el del `generation_config.json`.
+   Si la ficha del modelo pide otro sin razonar, o no trae ese fichero, se añade con `hnf10 sampling`.
+7. **Pruebas** del mapeo y del recuento, y la familia en la tabla de arriba.
 
 ## Documentación
 
 - [docs/HNFV10.md](docs/HNFV10.md): el contenedor (cabecera, componentes, tensores, hashes,
-  procedencia y propiedades, entre ellas las marcas del chat).
+  procedencia y propiedades, entre ellas las marcas del chat y el muestreo).
 - [docs/HQS_FORMATOS.md](docs/HQS_FORMATOS.md): los formatos de cuantización y cuáles valen.
 
 ## Pruebas

@@ -90,6 +90,19 @@ enum Command {
         #[arg(long)] escalones: String,
         #[arg(long, default_value = "")] commit: String,
     },
+    /// Escribe en un HNFv10 ya convertido el muestreo que recomienda el fabricante, en el propio
+    /// fichero y sin tocar los pesos. `convert` ya guarda el del checkpoint.
+    Sampling {
+        file: PathBuf,
+        /// Carpeta con el generation_config.json del fabricante.
+        #[arg(long)] model: Option<PathBuf>,
+        /// Valores a mano, `temperature=1.0,top_p=0.95,top_k=20`: completan o pisan los de --model.
+        /// También min_p, presence_penalty y repetition_penalty.
+        #[arg(long)] general: Option<String>,
+        /// Los de los turnos sin razonamiento, si la ficha del modelo pide otros.
+        #[arg(long)] no_thinking: Option<String>,
+        #[arg(long, default_value = "")] commit: String,
+    },
     /// Copia un HNFv10 y deja la copia «en curso» para que una herramienta modifique pesos.
     BeginEdit {
         #[arg(long)] from: PathBuf,
@@ -352,6 +365,21 @@ fn main() -> Result<()> {
         Command::Requantize { from, to, escalones, commit } => {
             let r = helios_convert_v10::requantize::requantize(&from, &to, &escalones, &commit)?;
             println!("listo: {} ({} tensores a HQ8, {} bytes menos), identidad {}", to.display(), r.changed, r.saved, hex(&r.identity));
+        }
+        Command::Sampling { file, model, general, no_thinking, commit } => {
+            use helios_convert_v10::sampling;
+            let mut values = match &model {
+                Some(dir) => sampling::from_checkpoint(dir)?,
+                None => vec![],
+            };
+            anyhow::ensure!(model.is_none() || !values.is_empty() || general.is_some(), "el generation_config.json no está o no trae muestreo");
+            for value in general.as_deref().map(sampling::parse).transpose()?.unwrap_or_default() {
+                values.retain(|(key, _)| *key != value.0);
+                values.push(value);
+            }
+            let plain = no_thinking.as_deref().map(sampling::parse).transpose()?;
+            let changed = sampling::set(&file, (!values.is_empty()).then_some(&values), plain.as_ref(), &commit)?;
+            println!("{}: {}", file.display(), if changed { "muestreo escrito" } else { "ya lo llevaba, no cambia nada" });
         }
         Command::BeginEdit { from, to, tool, touch } => {
             let n = edit::begin_edit(&from, &to, &tool, &touch, step::REFINE)?;

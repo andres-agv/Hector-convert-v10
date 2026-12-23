@@ -283,6 +283,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         crate::chat::push(&mut md, 3, crate::chat::gemma4_marks(bytes, &crate::chat::tokenizer_config(o.model)?)?);
     }
     if let (Some(t), Some(w)) = (&tower, &written) { t.register(&mut md, w, 1, 3)?; }
+    crate::sampling::push(&mut md, 3, o.model)?;
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
     let mut params = vec![

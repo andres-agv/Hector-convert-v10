@@ -47,6 +47,7 @@ pub mod step {
     pub const MIGRATE: u32 = 5;
     pub const ADD_COMPONENT: u32 = 6;
     pub const REQUANTIZE: u32 = 7;
+    pub const SAMPLING: u32 = 8;
     pub const COMPLETE: u32 = 1;
     pub const IN_PROGRESS: u32 = 2;
     pub const CANCELLED: u32 = 3;

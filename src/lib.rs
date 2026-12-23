@@ -13,6 +13,7 @@ pub mod convert;
 pub mod fixtures;
 pub mod vision;
 pub mod chat;
+pub mod sampling;
 pub mod gemma4_dense;
 pub mod qwen35;
 pub mod minicpm5;
