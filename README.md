@@ -17,6 +17,7 @@ lleva escrito.
 | FLUX.2 [klein] | `Flux2KleinPipeline` (diffusers) | generación de imagen: codificador Qwen3, DiT y VAE ([§18](docs/HNFV10.md)) |
 | Qwen-Image-2.1 («hex-image») | `QwenImage21Pipeline` (diffusers) | generación de imagen: codificador Qwen3-VL, DiT, VAE y torre de visión ([§19](docs/HNFV10.md)) |
 | Qwen-Image-2512 | `QwenImagePipeline` (diffusers) | generación de imagen con la LoRA Lightning fusionada y la modulación en tablas ([§22](docs/HNFV10.md)) |
+| Wan 2.2 T2V-A14B | `WanPipeline` (diffusers) | vídeo desde texto en 4 pasos: UMT5-XXL, los dos DiT con sus LoRA fusionadas y la modulación en tablas, y el decodificador del VAE ([§27](docs/HNFV10.md)) |
 | Inkling 2 Mini | `inkling2_loop` | texto y visión; expertos NVFP4/MXFP8 tal cual (`experts=original`) o recuantizados ([§23](docs/HNFV10.md)) |
 | MiniCPM5 MoE | `minicpm5_moe` | texto; los expertos sueltos del checkpoint se juntan, importancia por experto ([§24](docs/HNFV10.md)) |
 
@@ -105,6 +106,18 @@ DiT). Mismos grupos que FLUX.2 y un escalón más, `hq31_g16` (3,75 bits):
 target/release/hnf10 convert --model Qwen-Image-2512/ --out qwen-image-2512.v10.hnf \
     --lora Qwen-Image-2512-Lightning/Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors --pasos 8 \
     --escalones todo=hq8,text=hq44,dit=hq31_g16
+```
+
+Wan 2.2 T2V-A14B se convierte con sus dos LoRA de 4 pasos (lightx2v), las dos en una carpeta. Grupos
+`text`, `high`, `low`, `dit` (los dos DiT) e `io`. El codificador va en HQ8: en HQ44 el vídeo cambia más
+de escena. La receta da a cada tipo de matriz y tramo de bloques su escalón
+(`dit.<matriz>.<tramo>=<escalón>`): casi todo el error está en los 15 primeros bloques. La importancia sale de `tools/wan22/wan22_sensibilidad.py`
+del motor. Solo desde texto; el 5B y los de imagen a vídeo no se convierten:
+
+```bash
+target/release/hnf10 convert --model Wan2.2-T2V-A14B/ --out wan2.2-t2v-a14b.v10.hnf \
+    --lora Wan2.2-T2V-A14B/lora-4pasos --importance importancia/ \
+    --escalones "$(cat recetas/wan22-t2v-a14b.txt)"
 ```
 
 Inkling 2 Mini va con sus nombres originales (`model.llm.*`) y sus grupos son `emb`, `head`, `attn` y

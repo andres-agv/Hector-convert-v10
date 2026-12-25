@@ -471,6 +471,7 @@ impl HTFWriter {
             }
         }
         
+        let scores = config.get("unigram_scores").and_then(Value::as_array);
         // 2. Vocab (mismo formato que v1.2)
         if !vocab.is_empty() {
             buf.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
@@ -501,13 +502,16 @@ impl HTFWriter {
                     token_flags |= TOKEN_FLAG_ADDED;
                 }
                 
-                let score_type: u8 = 0;
+                // 0: sin puntuación. 1: detrás de los bytes de la pieza va su puntuación en f64 (Unigram).
+                let score = scores.and_then(|s| s.get(token_id as usize)).and_then(Value::as_f64);
+                let score_type: u8 = u8::from(score.is_some());
                 
                 buf.extend_from_slice(&token_id.to_le_bytes());
                 buf.extend_from_slice(&token_len.to_le_bytes());
                 buf.push(token_flags);
                 buf.push(score_type);
                 buf.extend_from_slice(token_bytes);
+                if let Some(score) = score { buf.extend_from_slice(&score.to_le_bytes()); }
                 pad_to(&mut buf, 4);
             }
         }
@@ -692,6 +696,17 @@ fn load_tokenizer_from_dir(dir: &Path) -> Result<(HashMap<String, u32>, Vec<Merg
         })
         .unwrap_or_default();
     
+    // Unigram (UMT5): el vocabulario es una lista de [pieza, puntuación] y el id es el puesto.
+    let mut unigram_scores: Vec<Value> = Vec::new();
+    if tokenizer["model"]["type"] == "Unigram" {
+        for (id, entry) in tokenizer["model"]["vocab"].as_array().into_iter().flatten().enumerate() {
+            let piece = entry[0].as_str().ok_or_else(|| anyhow::anyhow!("Unigram: la pieza {id} no es texto"))?;
+            anyhow::ensure!(entry[1].is_number(), "Unigram: la pieza {id} no trae puntuación");
+            anyhow::ensure!(vocab.insert(piece.to_string(), id as u32).is_none(), "Unigram: pieza repetida: {piece:?}");
+            unigram_scores.push(entry[1].clone());
+        }
+    }
+
     // ════════════════════════════════════════════════════════════════════════
     // v1.2.2 FALLBACK: Si vocab vacío, leer vocab.json (Phi-4, GPT-2 format)
     // ════════════════════════════════════════════════════════════════════════
@@ -920,6 +935,8 @@ fn load_tokenizer_from_dir(dir: &Path) -> Result<(HashMap<String, u32>, Vec<Merg
 
     let encoding_type = if tokenizer_model_type.eq_ignore_ascii_case("bpe") {
         "bpe"
+    } else if !unigram_scores.is_empty() {
+        "unigram"
     } else if tok_model_exists {
         "sentencepiece"
     } else if tokenizer_class.to_lowercase().contains("sentencepiece") 
@@ -964,6 +981,10 @@ fn load_tokenizer_from_dir(dir: &Path) -> Result<(HashMap<String, u32>, Vec<Merg
     }
     if let Some(normalizer) = tokenizer.get("normalizer") {
         config.insert("normalizer".to_string(), normalizer.clone());
+    }
+    if !unigram_scores.is_empty() {
+        if let Some(id) = tokenizer["model"]["unk_id"].as_u64() { config.insert("unk_token_id".to_string(), id.into()); }
+        config.insert("unigram_scores".to_string(), Value::Array(unigram_scores));
     }
     config.insert("byte_fallback".to_string(), Value::Bool(byte_fallback));
     config.insert("vocab_size".to_string(), Value::Number(vocab.len().into()));

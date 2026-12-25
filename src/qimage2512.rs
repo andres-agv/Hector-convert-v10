@@ -198,7 +198,7 @@ pub fn timestep_embedding(t: f32) -> Vec<f32> {
 }
 
 fn round_bf16(v: f32) -> f32 { bf16::from_f32(v).to_f32() }
-fn silu(v: f32) -> f32 { v / (1.0 + (-v).exp()) }
+pub(crate) fn silu(v: f32) -> f32 { v / (1.0 + (-v).exp()) }
 
 /// `W·x + b` con W de [salida, entrada] en el checkpoint, acumulando en FP32 y redondeando a BF16.
 fn linear(reader: &SafetensorReader, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
@@ -277,18 +277,19 @@ fn last_frame(raw: &[u8], shape: &[usize], width: usize) -> Vec<u8> {
     out
 }
 
-/// `W + alpha/rango · up·down`, en FP32.
-fn fused(reader: &SafetensorReader, lora: &SafetensorReader, source: &str) -> Result<Vec<f32>> {
-    let prefix = source.strip_suffix(".weight").context("la LoRA solo toca pesos")?;
+/// `W + alpha/rango · up·down`, en FP32. `prefix` es el nombre de la matriz en la LoRA; sin
+/// `alpha`, la escala es 1.
+pub(crate) fn fused(reader: &SafetensorReader, lora: &SafetensorReader, source: &str, prefix: &str) -> Result<Vec<f32>> {
     let mut w = reader.read(source)?;
     let down = lora.read(&format!("{prefix}.lora_down.weight"))?;
     let up = lora.read(&format!("{prefix}.lora_up.weight"))?;
-    let alpha = lora.read(&format!("{prefix}.alpha"))?[0];
+    let alpha_name = format!("{prefix}.alpha");
+    let alpha = if lora.tensor_info(&alpha_name).is_some() { Some(lora.read(&alpha_name)?[0]) } else { None };
     let shape = &reader.tensor_info(source).context("falta el peso")?.shape;
     let (rows, cols) = (shape[0], shape[1]);
     let rank = down.len() / cols;
     ensure!(rank * cols == down.len() && up.len() == rows * rank, "{prefix}: la LoRA no cuadra con {shape:?}");
-    let scale = alpha / rank as f32;
+    let scale = alpha.map_or(1.0, |a| a / rank as f32);
     w.par_chunks_mut(cols).enumerate().for_each(|(r, row)| {
         for k in 0..rank {
             let a = scale * up[r * rank + k];
@@ -320,7 +321,8 @@ fn write_payload(builder: &mut Builder, plan: &[Planned], origins: &[Origin], re
                     xxhash_rust::xxh3::xxh3_64(raw)
                 }
                 Origin::Fused => {
-                    let values = fused(reader, lora.context("falta la LoRA")?, &t.source)?;
+                    let prefix = t.source.strip_suffix(".weight").context("la LoRA solo toca pesos")?;
+                    let values = fused(reader, lora.context("falta la LoRA")?, &t.source, prefix)?;
                     let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
                     emit(&mut hashing, t, &raw, "F32", &[])?;
                     xxhash_rust::xxh3::xxh3_64(reader.read_raw(&t.source)?)
@@ -346,7 +348,7 @@ fn write_payload(builder: &mut Builder, plan: &[Planned], origins: &[Origin], re
     Ok((at, end, layout, hashes))
 }
 
-fn planned(canonical: String, source: &str, layer: i32, shape: Vec<usize>, dtype: &'static str) -> Planned {
+pub(crate) fn planned(canonical: String, source: &str, layer: i32, shape: Vec<usize>, dtype: &'static str) -> Planned {
     let elements: u64 = shape.iter().map(|&d| d as u64).product();
     Planned { canonical, source: source.into(), layer, shape, change: Change::None, dtype, bytes: stored_bytes(dtype, elements), parts: vec![] }
 }
@@ -420,7 +422,7 @@ fn tokenizer(model: &Path) -> Result<Vec<u8>> {
 /// Solo el tokenizer, para comprobarlo sin convertir el modelo entero.
 pub fn tokenizer_htf(model: &Path) -> Result<Vec<u8>> { tokenizer(model) }
 
-fn read_json(path: &Path) -> Result<serde_json::Value> {
+pub(crate) fn read_json(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).with_context(|| format!("falta {}", path.display()))?)
         .with_context(|| format!("{} no es JSON", path.display()))
 }

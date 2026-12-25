@@ -956,3 +956,94 @@ hnf10 sampling modelo.hnf --general temperature=1.0,top_p=0.95,top_k=20
 
 Trabaja en el propio fichero: añade los metadatos al final y cambia de cabecera (§2), sin copiar ni leer los pesos, y
 deja un paso de procedencia. El SHA-256 del fichero y su tamaño cambian; los tensores, no.
+
+## 27. Wan 2.2 T2V-A14B: vídeo desde texto en 4 pasos (2026-12-25)
+
+`hnf10 convert --model Wan2.2-T2V-A14B/ --lora <carpeta>` lo reconoce por el `model_index.json` de
+diffusers (`WanPipeline`) y pide los dos DiT: ni el 5B ni los de imagen a vídeo se convierten. `--lora`
+es una carpeta con las dos LoRA de 4 pasos de lightx2v (una con `high_noise` en el nombre y otra con
+`low_noise`); sin ella se busca `lora-4pasos/` dentro del checkpoint. Componentes de pesos:
+
+| id | tipo | componente | origen | tensores |
+|---|---|---|---|---|
+| 1 | 1 texto | `text.*`, el codificador UMT5-XXL | `text_encoder/` | 2 + 10 por capa (las 24) |
+| 5 | 5 difusión | `dit_high.*` y `dit_low.*`, cada uno con su LoRA fusionada | `transformer/`, `transformer_2/` y las LoRA | 9 + 27 por bloque, cada uno |
+| 6 | 6 autoencoder | `vae.*`, solo el decodificador | `vae/` | los de `decoder.` y `post_quant_conv` |
+
+más tokenizer y la configuración TNIH del texto.
+
+- **Los dos DiT** («MoE» por pasos, no por tokens): `dit_high` hace los pasos de mucho ruido y `dit_low`
+  los de poco. Van uno detrás de otro y cada uno por bloques, para leerlos y soltarlos por separado.
+- **LoRA fusionada**: `W + up·down` (no traen alpha) en las diez lineales de cada bloque.
+- **Modulación en tablas**, como en el §22: los pasos son fijos (1, 3/4, 1/2 y 1/4 con desplazamiento 5) y
+  cada DiT solo ve los suyos. `dit_X.blockN.mod` `[2, 6·5120]` (shift, scale y gate de la atención; shift,
+  scale y gate de la MLP) y `dit_X.norm_out.mod` `[2, 2·5120]` (scale, shift), en FP16. El embebido del
+  tiempo no va.
+- **DiT**, por bloque: `self.{q,k,v,o}` y `cross.{q,k,v,o}` (peso y sesgo), sus `{q_norm,k_norm}` (RMS sobre
+  todas las cabezas), `cross_norm` (LayerNorm con peso y sesgo) y `{mlp_up,mlp_down}` (GELU tanh). Fuera:
+  `patch_in` (los parches de 1×2×2 como lineal de 64 columnas), `text_in1`, `text_in2` y `proj_out`.
+- **Codificador**: `text.layerN.attn.{q,k,v,o}_proj`, `attn.rel_bias` (32 cubos por cabeza, cada capa el
+  suyo), `mlp.{gate,up,down}` (`down(gelu(gate) · up)`) y dos normas RMS. TNIH no tiene campos para el sesgo
+  relativo: va en `umt5_*`.
+- **VAE**: el de Wan 2.1. Los núcleos causales 3D `[salida, entrada, t, kh, kw]` se guardan
+  `[salida, t·entrada, kh, kw]`, con el tiempo por fuera de los canales: el motor los calcula como una
+  convolución 2D sobre los cuadros apilados, del más antiguo al actual.
+- **Tokenizer** Unigram: el HTF guarda la puntuación de cada pieza.
+
+Propiedades de la configuración:
+
+| clave | valor | qué es |
+|---|---|---|
+| `video_family` | `wan22` | familia del generador |
+| `video_prompt_max_tokens` | 512 | |
+| `video_fps`, `video_default_frames` | 16, 81 | los cuadros son 4n + 1 |
+| `video_default_width`, `video_default_height`, `video_size_multiple` | 832, 480, 16 | |
+| `video_sigmas` | 1, 0,9375, 0,8333, 0,625 | un paso por sigma; el último va a 0 |
+| `video_experts`, `video_steps_per_expert` | `dit_high,dit_low`, 2 | quién hace cada paso; una fila de sus tablas por paso |
+| `umt5_relative_buckets`, `umt5_relative_max_distance` | 32, 128 | |
+| `dit_layers`, `dit_heads`, `dit_head_dim`, `dit_mlp_hidden` | 40, 40, 128, 13824 | |
+| `dit_in_channels`, `dit_patch`, `dit_context_dim` | 16, 2, 4096 | |
+| `dit_rope_axes`, `dit_rope_theta`, `dit_norm_eps` | `44,42,42` (tiempo, alto, ancho), 10000, 1e-6 | |
+| `vae_latent_channels`, `vae_base_dim`, `vae_dim_mult`, `vae_res_blocks` | 16, 96, `1,2,4,4`, 2 | |
+| `vae_temporal_downsample`, `vae_scale`, `vae_scale_temporal` | `0,1,1`, 8, 4 | |
+| `vae_latents_mean`, `vae_latents_std` | 16 valores cada una | |
+
+Escalones: grupos `text`, `high`, `low`, `dit` (los dos), `io` y `todo`, con `fp16`, `hq8`, `hq52`, `hq44` o
+`hq31_g16`. Dentro de los DiT, una regla da su escalón a un tipo de matriz en todos los bloques o en un tramo:
+`high.self.v.0-4=hq52`, `low.mlp_down=hq8`, `dit.self.q.0-14=hq52` (los dos DiT); manda la última que toca.
+`patch_in`, el sesgo relativo, las normas, las tablas y el VAE van siempre en FP16. `--bloques N` deja los N
+primeros bloques de cada DiT, para pruebas. `--importance <carpeta>` calibra las matrices de los DiT que van en
+HQ44, HQ52 o HQ31 con un `<nombre canónico>.f32` por matriz (media de x² por columna de entrada), que escribe
+`tools/wan22/wan22_sensibilidad.py` del motor.
+
+**Dónde está el error de los DiT.** Esa herramienta cambia en la referencia (FP32, 320×192×17, dos textos) un
+tipo de matriz en un tramo de bloques por su versión HQ44 y mira cuánto se aparta la velocidad del paso. Los 15
+primeros bloques de cada DiT ponen el 92 % del error al cuadrado en `dit_high` y el 97 % en `dit_low`; del 20 en
+adelante, el 4 y el 1 %. Por tipos, lo que más pesa son `self.o`, `self.v` y la MLP, y en `dit_low` también `self.k` y `cross.q`.
+De ahí las recetas (todas con el codificador y `io` en HQ8; velocidad de cada paso frente a diffusers en BF16 con la
+entrada forzada, 832×480; «mercado» no estaba en la calibración):
+
+| Receta de los DiT | Tamaño | mercado, 33 cuadros | costa, 33 | zorro, 81 |
+|---|---|---|---|---|
+| `dit=hq44`, sin importancia | 23,0 GB | 21/33/19/12 % | 18/23/12/10 % | 10/18/12/9 % |
+| bloques 0-14 en HQ52, importancia | 24,3 GB | 15/24/15/10 % | 10/17/10/9 % | 8/13/10/7 % |
+| por matriz y tramo, con `low` 20-39 en HQ31, importancia | 24,8 GB | 13/22/14/11 % | 12/14/11/10 % | 9/12/11/9 % |
+| 0-9 en HQ8 y 10-19 en HQ52, importancia | 27,2 GB | 12/23/12/8 % | 8/14/9/8 % | 8/11/8/6 % |
+| **por matriz y tramo**, importancia | 27,2 GB | 11/22/12/8 % | 10/12/8/8 % | 8/12/8/6 % |
+
+La recomendada es la última, en `recetas/wan22-t2v-a14b.txt`: cada matriz y tramo de cinco bloques lleva HQ8, HQ52 o
+HQ44 según cuánto error quita por byte. Queda igualada con la de 0-9 en HQ8. Para equipos con menos RAM, la de 0-14 en
+HQ52. El HQ31 en los últimos bloques no compensa: estropea los dos pasos finales, los del detalle.
+
+Lo que queda es cuantización: con los pesos de la de 0-9 en HQ8, la referencia en FP32 se
+aparta un 8,2/9,2/8,7/8,1 % (zorro pequeño) y el motor, un 8,4/10,2/8,9/8,2 %.
+
+La conversión tarda unos 20 min con 16 hilos. El codificador en
+HQ44 ahorra 2,7 GB pero se nota: su salida se aparta un 16-35 % según el prompt (en HQ8, un 1,2-1,5 %) y el
+vídeo cambia de escena. Frente a diffusers con el mismo ruido, un plano de costa de 33 cuadros da 13,5 dB
+con el texto exacto, 13,7 con el codificador en HQ8 y 10,3 en HQ44. Con dos bloques en FP16 (`--bloques 2`)
+el DiT del motor se aparta un 0,06-0,11 % por bloque.
+
+La referencia con volcados es `tools/wan22/wan22_ref.py` del motor;
+`WAN22=<checkpoint> WAN22_REF=<carpeta> cargo test --release -- --ignored wan22` compara con ella las tablas
+de modulación.

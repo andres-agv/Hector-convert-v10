@@ -72,11 +72,12 @@ enum Command {
         /// (codificador), dit (bloques del DiT), io (el resto del DiT) y todo.
         #[arg(long)] escalones: Option<String>,
         /// Qwen-Image-2512: la LoRA Lightning que se fusiona; con ella la modulación va en tablas
-        /// para sus pasos fijos (docs/HNFV10.md §22).
+        /// para sus pasos fijos (docs/HNFV10.md §22). Wan 2.2: la carpeta con sus dos LoRA de 4 pasos
+        /// (por defecto, `lora-4pasos/` del checkpoint; §27).
         #[arg(long)] lora: Option<PathBuf>,
         /// Qwen-Image-2512: los pasos para los que está destilada la LoRA (8 o 4).
         #[arg(long, default_value_t = 8)] pasos: usize,
-        /// Qwen-Image-2512, para pruebas: solo los primeros N bloques del DiT.
+        /// Qwen-Image-2512 y Wan 2.2, para pruebas: solo los primeros N bloques de cada DiT.
         #[arg(long)] bloques: Option<usize>,
         #[arg(long, default_value = "")] commit: String,
         #[arg(long, default_value_t = 10)] threads: usize,
@@ -198,7 +199,22 @@ fn main() -> Result<()> {
                 println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 return Ok(());
             }
-            anyhow::ensure!(lora.is_none() && bloques.is_none(), "--lora y --bloques son de Qwen-Image-2512");
+            if helios_convert_v10::wan22::is_wan22(&model) {
+                // Wan 2.2 T2V-A14B con sus dos LoRA de 4 pasos: escalones por --escalones (text, high, low, dit, io).
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
+                    && mlp.is_none() && mlp_down.is_none() && like.is_none(),
+                    "Wan 2.2 elige formato con --escalones (text, high, low, dit, io o todo) y las LoRA con --lora <carpeta>");
+                let lora = lora.unwrap_or_else(|| model.join("lora-4pasos"));
+                let levels = match &escalones {
+                    Some(spec) => helios_convert_v10::wan22::Levels::parse(spec)?,
+                    None => helios_convert_v10::wan22::Levels::fp16(),
+                };
+                let identity = helios_convert_v10::wan22::convert(&helios_convert_v10::wan22::Options {
+                    model: &model, out: &out, commit: &commit, levels, lora: &lora, importance: importance.as_deref(), max_blocks: bloques })?;
+                println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                return Ok(());
+            }
+            anyhow::ensure!(lora.is_none() && bloques.is_none(), "--lora y --bloques son de Qwen-Image-2512 y Wan 2.2");
             if helios_convert_v10::inkling2::is_inkling2(&model) {
                 // Inkling 2 Mini, con sus nombres originales: escalones por --escalones (emb, head, attn, experts).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none()
