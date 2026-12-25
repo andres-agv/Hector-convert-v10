@@ -587,6 +587,8 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     }
     for i in 0..md.components.len() { md.components[i].composite = md.composite(&md.components[i]); }
 
+    // Solo el nombre de cada carpeta: el fichero se publica y la ruta es de este equipo.
+    let folder = |d: &Path| d.file_name().unwrap_or_default().to_string_lossy().to_string();
     let identity = md.identity();
     let loras = dit_readers.iter().map(|d| d.3.file_name().unwrap_or_default().to_string_lossy().to_string()).collect::<Vec<_>>().join(",");
     md.provenance.push(Step { kind: step::CONVERT, state: step::COMPLETE, tool: "hnf10 convert".into(),
@@ -594,13 +596,13 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         calibration: String::new(), touched: vec![], params: vec![
             Property { key: "family".into(), value: Value::Str("wan22".into()) },
             Property { key: "profile".into(), value: Value::Str(o.levels.describe()) },
-            Property { key: "calibration".into(), value: Value::Str(o.importance.map_or("none".into(), |d| d.display().to_string())) },
+            Property { key: "calibration".into(), value: Value::Str(o.importance.map_or("none".into(), folder)) },
             Property { key: "lora".into(), value: Value::Str(loras) },
             Property { key: "lora_matrices".into(), value: Value::Int(lora_used as i64) },
             Property { key: "blocks".into(), value: Value::Str(format!("{blocks} de {all_blocks}")) },
             Property { key: "fp16_inexact_values".into(), value: Value::Int(inexact as i64) },
             Property { key: "base_id".into(), value: Value::Str(base_id) },
-            Property { key: "source_model".into(), value: Value::Str(o.model.display().to_string()) },
+            Property { key: "source_model".into(), value: Value::Str(folder(o.model)) },
         ] });
     builder.finish(md)?;
 
