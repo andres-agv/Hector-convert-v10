@@ -200,7 +200,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if helios_convert_v10::wan22::is_wan22(&model) {
-                // Wan 2.2 T2V-A14B con sus dos LoRA de 4 pasos: escalones por --escalones (text, high, low, dit, io).
+                // Wan 2.2 A14B (T2V o I2V) con sus dos LoRA de 4 pasos: escalones por --escalones (text, high, low, dit, io).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()
                     && mlp.is_none() && mlp_down.is_none() && like.is_none(),
                     "Wan 2.2 elige formato con --escalones (text, high, low, dit, io o todo) y las LoRA con --lora <carpeta>");

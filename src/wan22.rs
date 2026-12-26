@@ -1,16 +1,23 @@
-//! Conversión de Wan 2.2 T2V-A14B (diffusers, `WanPipeline`) con sus dos LoRA de 4 pasos a HNFv10:
-//! vídeo desde texto en 4 pasos fijos.
+//! Conversión de Wan 2.2 A14B (diffusers) con sus dos LoRA de 4 pasos a HNFv10: vídeo en 4 pasos fijos,
+//! desde texto (T2V, `WanPipeline`) o desde una foto y texto (I2V, `WanImageToVideoPipeline`).
 //!
 //! | carpeta | componente | qué es |
 //! |---|---|---|
 //! | `text_encoder/` (UMT5-XXL, solo codificador) | TEXT `text.*` | el codificador del prompt |
 //! | `transformer/` + LoRA `*high_noise*` | DIFFUSION `dit_high.*` | el DiT de mucho ruido: los dos primeros pasos |
 //! | `transformer_2/` + LoRA `*low_noise*` | DIFFUSION `dit_low.*` | el de poco ruido: los dos últimos |
-//! | `vae/` (`AutoencoderKLWan`, el de Wan 2.1) | AUTOENCODER `vae.*` | solo el decodificador |
+//! | `vae/` (`AutoencoderKLWan`, el de Wan 2.1) | AUTOENCODER `vae.*` | el decodificador y, en I2V, el codificador |
 //!
 //! más el tokenizer (Unigram, con sus puntuaciones) y la configuración TNIH.
 //!
-//! **Las LoRA van fusionadas**: `W + up·down` (no traen alpha) en las diez lineales de cada bloque.
+//! **Las LoRA van fusionadas** en todo lo que toquen (`wan22_lora.rs`): `W + up·down` en las diez lineales de
+//! cada bloque y, en I2V, también en lo demás.
+//!
+//! **I2V**: el DiT recibe 36 canales, los 16 latentes con ruido y 20 fijos: la máscara (4: 1 en el cuadro de la
+//! foto) y los 16 latentes de un vídeo con la foto en el primer cuadro y ceros detrás. De ahí el codificador del VAE.
+//!
+//! **Con poco disco**: mientras exista `transformer_2/PENDIENTE`, los pesos de ese DiT no se leen (su cabecera, lo
+//! pequeño y el embebido del tiempo sí tienen que estar): se espera a que el fichero se rellene en su sitio.
 //!
 //! **La modulación va precalculada**, como en Qwen-Image-2512: los pasos son fijos (sigmas 1, 3/4,
 //! 1/2 y 1/4 con desplazamiento 5) y cada DiT solo ve los suyos. `dit_X.blockN.mod` `[2, 6·dim]`
@@ -27,8 +34,9 @@ use crate::file::{open, verify_tensors, Builder};
 use crate::format::align_up;
 use crate::hints::binary::build_execution_hints_binary;
 use crate::metadata::{kind, step, Component, Metadata, Property, Step, Tensor, Value};
-use crate::qimage2512::{fused, planned, read_json, silu};
-use crate::qwen35::{emit, source_f32, Hashing, Planned, TENSOR_ALIGN};
+use crate::qimage2512::{planned, read_json, silu};
+use crate::qwen35::{emit, Hashing, Planned, TENSOR_ALIGN};
+use crate::wan22_lora;
 use crate::SafetensorReader;
 use anyhow::{bail, ensure, Context, Result};
 use half::f16;
@@ -41,6 +49,8 @@ pub const STEPS: usize = 4;
 pub const SHIFT: f64 = 5.0;
 /// Los DiT en el orden en que trabajan: carpeta, prefijo en el HNF y trozo del nombre de su LoRA.
 const EXPERTS: [(&str, &str, &str); 2] = [("transformer", "dit_high", "high_noise"), ("transformer_2", "dit_low", "low_noise")];
+/// La clase de diffusers del modelo que parte de una foto.
+const IMAGE_PIPELINE: &str = "WanImageToVideoPipeline";
 const STEPS_PER_EXPERT: usize = STEPS / EXPERTS.len();
 
 pub struct Options<'a> {
@@ -200,18 +210,6 @@ pub fn map_dit(name: &str) -> Option<(String, i32)> {
     Some((format!("block{block}.{part}.{kind}"), block as i32))
 }
 
-/// El nombre en la LoRA (el del repositorio original de Wan) de una matriz de diffusers.
-pub fn lora_prefix(name: &str) -> Option<String> {
-    let (index, module) = name.strip_suffix(".weight")?.strip_prefix("blocks.")?.split_once('.')?;
-    let part = match module {
-        "attn1.to_q" => "self_attn.q", "attn1.to_k" => "self_attn.k", "attn1.to_v" => "self_attn.v", "attn1.to_out.0" => "self_attn.o",
-        "attn2.to_q" => "cross_attn.q", "attn2.to_k" => "cross_attn.k", "attn2.to_v" => "cross_attn.v", "attn2.to_out.0" => "cross_attn.o",
-        "ffn.net.0.proj" => "ffn.0", "ffn.net.2" => "ffn.2",
-        _ => return None,
-    };
-    Some(format!("diffusion_model.blocks.{index}.{part}"))
-}
-
 pub fn expected_text(layers: usize) -> usize { 2 + 10 * layers }
 /// Por bloque: ocho lineales de atención y dos de la MLP con su sesgo, cuatro normas de q y k, la
 /// norma con peso y sesgo de la atención cruzada y la tabla. Fuera: cuatro lineales con sesgo y la tabla.
@@ -230,27 +228,26 @@ pub fn timestep_embedding(t: f32) -> Vec<f32> {
 }
 
 /// `W·x + b` en FP32, como diffusers deja el embebido del tiempo.
-fn linear(reader: &SafetensorReader, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
+fn linear(reader: &SafetensorReader, lora: &SafetensorReader, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
     let name = format!("{prefix}.weight");
-    let info = reader.tensor_info(&name).with_context(|| format!("falta {name}"))?;
-    ensure!(info.shape.len() == 2 && info.shape[1] == x.len(), "{name}: forma {:?} y entrada {}", info.shape, x.len());
-    let (rows, cols, dtype) = (info.shape[0], info.shape[1], info.dtype.clone());
-    let w = reader.read_raw(&name)?;
-    let bias = reader.read(&format!("{prefix}.bias"))?;
-    Ok((0..rows).into_par_iter().map(|r| {
-        (0..cols).map(|c| source_f32(w, &dtype, r * cols + c) as f64 * x[c] as f64).sum::<f64>() as f32 + bias[r]
+    let shape = &reader.tensor_info(&name).with_context(|| format!("falta {name}"))?.shape;
+    ensure!(shape.len() == 2 && shape[1] == x.len(), "{name}: forma {shape:?} y entrada {}", x.len());
+    let w = wan22_lora::read(reader, lora, &name)?;
+    let bias = wan22_lora::read(reader, lora, &format!("{prefix}.bias"))?;
+    Ok(w.par_chunks(x.len()).zip(&bias).map(|(row, b)| {
+        row.iter().zip(x).map(|(&w, &x)| w as f64 * x as f64).sum::<f64>() as f32 + b
     }).collect())
 }
 
 type Table = (String, i32, Vec<usize>, Vec<u8>);
 
 /// Las tablas de modulación de un DiT, una fila por cada uno de sus pasos.
-fn modulation_tables(reader: &SafetensorReader, blocks: usize, sigmas: &[f32], inexact: &mut u64) -> Result<Vec<Table>> {
+fn modulation_tables(reader: &SafetensorReader, lora: &SafetensorReader, blocks: usize, sigmas: &[f32], inexact: &mut u64) -> Result<Vec<Table>> {
     let (mut temb, mut projected) = (Vec::new(), Vec::new());
     for &sigma in sigmas {
-        let hidden = linear(reader, "condition_embedder.time_embedder.linear_1", &timestep_embedding(sigma * 1000.0))?;
-        let e = linear(reader, "condition_embedder.time_embedder.linear_2", &hidden.into_iter().map(silu).collect::<Vec<_>>())?;
-        projected.push(linear(reader, "condition_embedder.time_proj", &e.iter().map(|&v| silu(v)).collect::<Vec<_>>())?);
+        let hidden = linear(reader, lora, "condition_embedder.time_embedder.linear_1", &timestep_embedding(sigma * 1000.0))?;
+        let e = linear(reader, lora, "condition_embedder.time_embedder.linear_2", &hidden.into_iter().map(silu).collect::<Vec<_>>())?;
+        projected.push(linear(reader, lora, "condition_embedder.time_proj", &e.iter().map(|&v| silu(v)).collect::<Vec<_>>())?);
         temb.push(e);
     }
     let dim = temb[0].len();
@@ -268,13 +265,13 @@ fn modulation_tables(reader: &SafetensorReader, blocks: usize, sigmas: &[f32], i
     };
     let mut out = Vec::new();
     for i in 0..blocks {
-        let table = reader.read(&format!("blocks.{i}.scale_shift_table"))?;
+        let table = wan22_lora::read(reader, lora, &format!("blocks.{i}.scale_shift_table"))?;
         ensure!(table.len() == 6 * dim, "blocks.{i}.scale_shift_table: {} valores", table.len());
         let (shape, bytes) = pack("modulación", projected.iter().map(|p| p.iter().zip(&table).map(|(a, b)| a + b).collect()).collect())?;
         out.push((format!("block{i}.mod"), i as i32, shape, bytes));
     }
     // diffusers la guarda (shift, scale); aquí (scale, shift), como en el 2512.
-    let table = reader.read("scale_shift_table")?;
+    let table = wan22_lora::read(reader, lora, "scale_shift_table")?;
     ensure!(table.len() == 2 * dim, "scale_shift_table: {} valores", table.len());
     let (shape, bytes) = pack("norm_out", temb.iter().map(|e| {
         (0..2 * dim).map(|j| e[j % dim] + table[(j + dim) % (2 * dim)]).collect()
@@ -286,8 +283,8 @@ fn modulation_tables(reader: &SafetensorReader, blocks: usize, sigmas: &[f32], i
 /// De dónde salen los bytes de cada tensor planeado.
 enum Origin<'a> {
     Source(&'a SafetensorReader),
-    /// Con la LoRA sumada; el nombre de la matriz en ella.
-    Fused(&'a SafetensorReader, &'a SafetensorReader, String),
+    /// Con lo que la LoRA le suma.
+    Fused(&'a SafetensorReader, &'a SafetensorReader),
     /// Calculado aquí, ya en FP16.
     Table(Vec<u8>),
     /// Un núcleo causal 3D con el tiempo por fuera de los canales de entrada.
@@ -317,7 +314,15 @@ fn importance_for(dir: Option<&Path>, t: &Planned) -> Result<Vec<f32>> {
 
 type Payload = (u64, u64, Vec<u64>, Vec<([u8; 16], u64)>);
 
-fn write_payload(builder: &mut Builder, entries: &[(Planned, Origin)], importance: Option<&Path>, inexact: &mut u64) -> Result<Payload> {
+/// Espera mientras `marker` exista: el fichero que se va a leer aún se está rellenando.
+fn wait_for(marker: &Path) {
+    if marker.exists() { println!("esperando a que desaparezca {}", marker.display()); }
+    while marker.exists() { std::thread::sleep(std::time::Duration::from_secs(1)); }
+}
+
+/// `pending`: el prefijo de unos tensores y la marca que hay que esperar antes de leer el primero.
+fn write_payload(builder: &mut Builder, entries: &[(Planned, Origin)], importance: Option<&Path>, pending: Option<(&str, &Path)>,
+                 inexact: &mut u64) -> Result<Payload> {
     let mut layout = Vec::with_capacity(entries.len());
     let mut end = 0u64;
     for (t, _) in entries { let at = align_up(end, TENSOR_ALIGN); layout.push(at); end = at + t.bytes; }
@@ -326,6 +331,7 @@ fn write_payload(builder: &mut Builder, entries: &[(Planned, Origin)], importanc
         let mut written = 0u64;
         for ((t, origin), &at) in entries.iter().zip(&layout) {
             w.write_all(&vec![0u8; (at - written) as usize])?;
+            if let Some((prefix, marker)) = pending { if t.canonical.starts_with(prefix) { wait_for(marker); } }
             let mut hashing = Hashing { inner: &mut *w, state: xxhash_rust::xxh3::Xxh3::new(), written: 0 };
             let source_hash = match origin {
                 Origin::Source(reader) => {
@@ -333,8 +339,8 @@ fn write_payload(builder: &mut Builder, entries: &[(Planned, Origin)], importanc
                     *inexact += emit(&mut hashing, t, raw, &reader.tensor_info(&t.source).unwrap().dtype, &[])?;
                     xxhash_rust::xxh3::xxh3_64(raw)
                 }
-                Origin::Fused(reader, lora, prefix) => {
-                    let raw: Vec<u8> = fused(reader, lora, &t.source, prefix)?.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Origin::Fused(reader, lora) => {
+                    let raw: Vec<u8> = wan22_lora::read(reader, lora, &t.source)?.iter().flat_map(|v| v.to_le_bytes()).collect();
                     emit(&mut hashing, t, &raw, "F32", &importance_for(importance, t)?)?;
                     xxhash_rust::xxh3::xxh3_64(reader.read_raw(&t.source)?)
                 }
@@ -382,9 +388,9 @@ fn text_hints(text: &serde_json::Value) -> Result<serde_json::Value> {
 /// Solo el tokenizer, para comprobarlo sin convertir el modelo entero.
 pub fn tokenizer_htf(model: &Path) -> Result<Vec<u8>> { crate::htf::build_htf(model.join("tokenizer")) }
 
-/// ¿Es Wan 2.2 A14B de texto a vídeo, con sus dos DiT, en formato diffusers?
+/// ¿Es Wan 2.2 A14B, de texto o de imagen a vídeo, en formato diffusers?
 pub fn is_wan22(model: &Path) -> bool {
-    read_json(&model.join("model_index.json")).map_or(false, |m| m["_class_name"] == "WanPipeline")
+    read_json(&model.join("model_index.json")).map_or(false, |m| m["_class_name"] == "WanPipeline" || m["_class_name"] == IMAGE_PIPELINE)
 }
 
 fn find_lora(folder: &Path, class: &str) -> Result<PathBuf> {
@@ -399,8 +405,9 @@ fn find_lora(folder: &Path, class: &str) -> Result<PathBuf> {
 pub fn convert(o: &Options) -> Result<[u8; 16]> {
     ensure!(!o.out.exists(), "{} ya existe", o.out.display());
     let index = read_json(&o.model.join("model_index.json"))?;
-    ensure!(index["_class_name"] == "WanPipeline" && index["transformer_2"][0].is_string(),
-        "requiere Wan 2.2 T2V-A14B, con transformer y transformer_2 (el 5B y los de imagen a vídeo no se convierten)");
+    ensure!(is_wan22(o.model) && index["transformer_2"][0].is_string(),
+        "requiere Wan 2.2 A14B, T2V o I2V, con transformer y transformer_2 (el 5B no se convierte)");
+    let from_image = index["_class_name"] == IMAGE_PIPELINE;
     let text = read_json(&o.model.join("text_encoder/config.json"))?;
     ensure!(text["model_type"] == "umt5" && text["dense_act_fn"] == "gelu_new" && text["is_gated_act"] == true,
         "el codificador de Wan que se conoce es UMT5 con gated-gelu");
@@ -409,9 +416,9 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     for d in [&dit, &dit_low] {
         ensure!(d["_class_name"] == "WanTransformer3DModel" && d["patch_size"] == json!([1, 2, 2]) && d["image_dim"].is_null()
             && d["added_kv_proj_dim"].is_null() && d["qk_norm"] == "rms_norm_across_heads" && d["cross_attn_norm"] == true
-            && d["in_channels"] == d["out_channels"], "un DiT de Wan con opciones que esta conversión no conoce");
+            && d["in_channels"].as_u64() == d["out_channels"].as_u64().map(|c| if from_image { 2 * c + 4 } else { c }), "un DiT de Wan con opciones que esta conversión no conoce");
     }
-    for key in ["num_layers", "num_attention_heads", "attention_head_dim", "ffn_dim", "in_channels", "text_dim", "freq_dim"] {
+    for key in ["num_layers", "num_attention_heads", "attention_head_dim", "ffn_dim", "in_channels", "out_channels", "text_dim", "freq_dim"] {
         ensure!(dit[key] == dit_low[key], "los dos DiT tienen {key} distinto");
     }
     ensure!(dit["freq_dim"] == 256, "freq_dim distinto de 256");
@@ -451,37 +458,38 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let mut lora_used = 0usize;
     for (e, (prefix, reader, lora, _)) in dit_readers.iter().enumerate() {
         let before = dit_entries.len();
-        let mut used = 0usize;
+        let (mut used, mut names) = (0usize, Vec::new());
         for (name, info) in reader.iter_tensors() {
             check_dtype(name, &info.dtype)?;
-            if is_modulation(name) || dropped(name) { continue; }
+            if dropped(name) { continue; }
+            names.push(name);
+            if is_modulation(name) { continue; }
             let (canonical, layer) = map_dit(name).with_context(|| format!("{name}: tensor del DiT que esta conversión no conoce"))?;
             let canonical = format!("{prefix}.{canonical}");
             // Los parches [dim, canales, 1, 2, 2] son una lineal sobre los canales de cada parche.
             let shape = if info.shape.len() == 5 { vec![info.shape[0], info.shape[1..].iter().product()] } else { info.shape.clone() };
             let dtype = o.levels.of(&canonical, &shape)?;
-            let origin = match lora_prefix(name).filter(|p| lora.tensor_info(&format!("{p}.lora_down.weight")).is_some()) {
-                Some(p) => { used += 1; Origin::Fused(reader, lora, p) }
-                None => Origin::Source(reader),
-            };
+            let parts = wan22_lora::parts(lora, name);
+            if name.starts_with("blocks.") && parts.iter().any(|p| p.ends_with(".lora_down.weight")) { used += 1; }
+            let origin = if parts.is_empty() { Origin::Source(reader) } else { Origin::Fused(reader, lora) };
             dit_entries.push((planned(canonical, name, layer, shape, dtype), origin));
         }
-        let in_lora = lora.iter_tensors().filter(|(n, _)| n.ends_with(".lora_down.weight"))
-            .filter(|(n, _)| !dropped(n.strip_prefix("diffusion_model.").unwrap_or(n))).count();
-        ensure!(used == in_lora && used == 10 * blocks, "{prefix}: la LoRA trae {in_lora} matrices, se usan {used} y se esperaban {}", 10 * blocks);
+        let left = wan22_lora::unused(lora, &names, dropped);
+        ensure!(left.is_empty(), "{prefix}: la LoRA trae {} tensores que no se saben aplicar, como {}", left.len(), left[0]);
+        ensure!(used == 10 * blocks, "{prefix}: la LoRA toca {used} matrices de los bloques y se esperaban {}", 10 * blocks);
         lora_used += used;
         let own = &sigmas[e * STEPS_PER_EXPERT..(e + 1) * STEPS_PER_EXPERT];
-        for (canonical, layer, shape, bytes) in modulation_tables(reader, blocks, own, &mut inexact)? {
+        for (canonical, layer, shape, bytes) in modulation_tables(reader, lora, blocks, own, &mut inexact)? {
             dit_entries.push((planned(format!("{prefix}.{canonical}"), "", layer, shape, "fp16"), Origin::Table(bytes)));
         }
         let count = dit_entries.len() - before;
         ensure!(count == expected_dit(blocks), "{prefix}: {count} tensores y se esperaban {}", expected_dit(blocks));
     }
-    // Solo decodifica: el codificador del VAE no hace falta para generar desde texto.
+    // El codificador del VAE solo hace falta para partir de una foto.
     let mut vae_entries = Vec::new();
     for (name, info) in vae_reader.iter_tensors() {
         check_dtype(name, &info.dtype)?;
-        if name.starts_with("encoder.") || name.starts_with("quant_conv.") { continue; }
+        if !from_image && (name.starts_with("encoder.") || name.starts_with("quant_conv.")) { continue; }
         let s = &info.shape;
         let canonical = format!("vae.{name}");
         vae_entries.push(if s.len() == 5 {
@@ -492,6 +500,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     }
     ensure!(text_entries.len() == expected_text(layers), "{} tensores del texto y se esperaban {}", text_entries.len(), expected_text(layers));
     ensure!(vae_entries.iter().any(|t| t.0.canonical.starts_with("vae.decoder.")), "el VAE no trae decodificador");
+    ensure!(!from_image || vae_entries.iter().any(|t| t.0.canonical.starts_with("vae.encoder.")), "el VAE no trae codificador");
     text_entries.sort_by(|a, b| (a.0.layer, &a.0.canonical).cmp(&(b.0.layer, &b.0.canonical)));
     // Un DiT detrás de otro, y cada uno por bloques: así se leen y se sueltan por separado.
     dit_entries.sort_by_cached_key(|t| (t.0.canonical.starts_with("dit_low."), t.0.layer, t.0.canonical.clone()));
@@ -503,11 +512,12 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     let base_id = crate::base_id::compute(&o.model.join("transformer"))?;
 
     let mut builder = Builder::create(o.out)?;
-    let text_payload = write_payload(&mut builder, &text_entries, o.importance, &mut inexact)?;
+    let text_payload = write_payload(&mut builder, &text_entries, o.importance, None, &mut inexact)?;
     let (tok_at, tok_hash) = builder.payload(tokenizer.len() as u64, 4096, |w| { w.write_all(&tokenizer)?; Ok(()) })?;
     let (cfg_at, cfg_hash) = builder.payload(config.len() as u64, 4096, |w| { w.write_all(&config)?; Ok(()) })?;
-    let dit_payload = write_payload(&mut builder, &dit_entries, o.importance, &mut inexact)?;
-    let vae_payload = write_payload(&mut builder, &vae_entries, o.importance, &mut inexact)?;
+    let marker = o.model.join(EXPERTS[1].0).join("PENDIENTE");
+    let dit_payload = write_payload(&mut builder, &dit_entries, o.importance, Some((EXPERTS[1].1, &marker)), &mut inexact)?;
+    let vae_payload = write_payload(&mut builder, &vae_entries, o.importance, None, &mut inexact)?;
 
     let mut md = Metadata::default();
     let add = |md: &mut Metadata, id: u32, kind: u32, name: &str, depends_on: Option<u32>, entries: &[(Planned, Origin)],
@@ -531,7 +541,7 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
     md.components.push(blob(2, kind::TOKENIZER, "tokenizer HTF3 (Unigram)", tok_at, tokenizer.len(), tok_hash));
     md.components.push(blob(3, kind::CONFIG, "configuración TNIH", cfg_at, config.len(), cfg_hash));
     add(&mut md, 5, kind::DIFFUSION, "difusión Wan 2.2 A14B (mucho y poco ruido, 4 pasos)", Some(1), &dit_entries, &dit_payload);
-    add(&mut md, 6, kind::AUTOENCODER, "decodificador del VAE de Wan 2.1", None, &vae_entries, &vae_payload);
+    add(&mut md, 6, kind::AUTOENCODER, if from_image { "VAE de Wan 2.1" } else { "decodificador del VAE de Wan 2.1" }, None, &vae_entries, &vae_payload);
 
     let int = |from: &serde_json::Value, key: &str| -> Result<Value> {
         Ok(Value::Int(from[key].as_i64().with_context(|| format!("falta {key}"))?))
@@ -566,7 +576,9 @@ pub fn convert(o: &Options) -> Result<[u8; 16]> {
         ("dit_heads", int(&dit, "num_attention_heads")?),
         ("dit_head_dim", Value::Int(head_dim as i64)),
         ("dit_mlp_hidden", int(&dit, "ffn_dim")?),
+        // En T2V son iguales; en I2V, los de más son la máscara y los latentes de la foto.
         ("dit_in_channels", int(&dit, "in_channels")?),
+        ("dit_out_channels", int(&dit, "out_channels")?),
         ("dit_patch", Value::Int(2)),
         ("dit_context_dim", int(&dit, "text_dim")?),
         ("dit_rope_axes", Value::Str(format!("{},{side},{side}", head_dim - 2 * side))),
@@ -628,8 +640,6 @@ mod tests {
         assert!(map_dit("blocks.3.scale_shift_table").is_none() && is_modulation("blocks.3.scale_shift_table"));
         assert!(is_modulation("scale_shift_table") && is_modulation("condition_embedder.time_proj.bias"));
         assert!(!is_modulation("condition_embedder.text_embedder.linear_1.weight"));
-        assert_eq!(lora_prefix("blocks.7.ffn.net.0.proj.weight"), Some("diffusion_model.blocks.7.ffn.0".into()));
-        assert!(lora_prefix("blocks.7.ffn.net.0.proj.bias").is_none() && lora_prefix("proj_out.weight").is_none());
     }
 
     #[test]
@@ -679,9 +689,10 @@ mod tests {
         for (e, (folder, _, _)) in EXPERTS.iter().enumerate() {
             let reader = SafetensorReader::from_folder(model.join(folder)).unwrap();
             let mut inexact = 0;
-            let tables = modulation_tables(&reader, 1, &sigmas()[2 * e..2 * e + 2], &mut inexact).unwrap();
-            let block = reader.read("blocks.0.scale_shift_table").unwrap();
-            let last = reader.read("scale_shift_table").unwrap();
+            let lora = SafetensorReader::from_file(find_lora(&model.join("lora-4pasos"), EXPERTS[e].2).unwrap()).unwrap();
+            let tables = modulation_tables(&reader, &lora, 1, &sigmas()[2 * e..2 * e + 2], &mut inexact).unwrap();
+            let block = wan22_lora::read(&reader, &lora, "blocks.0.scale_shift_table").unwrap();
+            let last = wan22_lora::read(&reader, &lora, "scale_shift_table").unwrap();
             for row in 0..2 {
                 let step = 2 * e + row;
                 let (projected, temb) = (npy_f32(&reference.join(format!("step{step}_mod.npy"))), npy_f32(&reference.join(format!("step{step}_temb.npy"))));

@@ -21,6 +21,7 @@ pub mod flux2;
 pub mod qimage21;
 pub mod qimage2512;
 pub mod wan22;
+pub mod wan22_lora;
 pub mod inkling2;
 pub mod inkling2_vision;
 

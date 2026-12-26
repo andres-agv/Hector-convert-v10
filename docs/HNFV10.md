@@ -957,10 +957,11 @@ hnf10 sampling modelo.hnf --general temperature=1.0,top_p=0.95,top_k=20
 Trabaja en el propio fichero: añade los metadatos al final y cambia de cabecera (§2), sin copiar ni leer los pesos, y
 deja un paso de procedencia. El SHA-256 del fichero y su tamaño cambian; los tensores, no.
 
-## 27. Wan 2.2 T2V-A14B: vídeo desde texto en 4 pasos (2026-12-25)
+## 27. Wan 2.2 A14B: vídeo en 4 pasos, desde texto o desde una foto y texto (2026-12-25)
 
 `hnf10 convert --model Wan2.2-T2V-A14B/ --lora <carpeta>` lo reconoce por el `model_index.json` de
-diffusers (`WanPipeline`) y pide los dos DiT: ni el 5B ni los de imagen a vídeo se convierten. `--lora`
+diffusers (`WanPipeline`, o `WanImageToVideoPipeline` para el I2V-A14B, que parte de una foto) y pide los dos DiT: el 5B
+no se convierte. `--lora`
 es una carpeta con las dos LoRA de 4 pasos de lightx2v (una con `high_noise` en el nombre y otra con
 `low_noise`); sin ella se busca `lora-4pasos/` dentro del checkpoint. Componentes de pesos:
 
@@ -968,13 +969,19 @@ es una carpeta con las dos LoRA de 4 pasos de lightx2v (una con `high_noise` en 
 |---|---|---|---|---|
 | 1 | 1 texto | `text.*`, el codificador UMT5-XXL | `text_encoder/` | 2 + 10 por capa (las 24) |
 | 5 | 5 difusión | `dit_high.*` y `dit_low.*`, cada uno con su LoRA fusionada | `transformer/`, `transformer_2/` y las LoRA | 9 + 27 por bloque, cada uno |
-| 6 | 6 autoencoder | `vae.*`, solo el decodificador | `vae/` | los de `decoder.` y `post_quant_conv` |
+| 6 | 6 autoencoder | `vae.*`, solo el decodificador; en I2V, entero | `vae/` | los de `decoder.` y `post_quant_conv`; en I2V, además `encoder.` y `quant_conv` |
 
 más tokenizer y la configuración TNIH del texto.
 
 - **Los dos DiT** («MoE» por pasos, no por tokens): `dit_high` hace los pasos de mucho ruido y `dit_low`
   los de poco. Van uno detrás de otro y cada uno por bloques, para leerlos y soltarlos por separado.
-- **LoRA fusionada**: `W + up·down` (no traen alpha) en las diez lineales de cada bloque.
+- **LoRA fusionada**: `W + up·down` (por alpha/rango, si lo traen) en las diez lineales de cada bloque. Las de I2V
+  (lightx2v, 1022) tocan también las lineales de fuera y suman diferencias sueltas a normas, sesgos y tablas (`.diff`, `.diff_b`,
+  `.diff_m`): van todas. Lo único que se deja son las ramas de imagen de Wan 2.1 (`_img`, `img_emb`), que estos DiT no
+  tienen; si sobra cualquier otro tensor, la conversión falla.
+- **I2V**: `patch_in` pasa de 64 a 144 columnas, porque el DiT recibe 36 canales: 16 de ruido, 4 de máscara (1 en el primer
+  cuadro latente, 0 en los demás) y 16 con los latentes, normalizados, de un vídeo con la foto en el primer cuadro y ceros
+  (gris) detrás. No hay codificador de imagen aparte. El motor lo sabe porque `dit_in_channels` es mayor que `dit_out_channels`.
 - **Modulación en tablas**, como en el §22: los pasos son fijos (1, 3/4, 1/2 y 1/4 con desplazamiento 5) y
   cada DiT solo ve los suyos. `dit_X.blockN.mod` `[2, 6·5120]` (shift, scale y gate de la atención; shift,
   scale y gate de la MLP) y `dit_X.norm_out.mod` `[2, 2·5120]` (scale, shift), en FP16. El embebido del
@@ -1002,7 +1009,7 @@ Propiedades de la configuración:
 | `video_experts`, `video_steps_per_expert` | `dit_high,dit_low`, 2 | quién hace cada paso; una fila de sus tablas por paso |
 | `umt5_relative_buckets`, `umt5_relative_max_distance` | 32, 128 | |
 | `dit_layers`, `dit_heads`, `dit_head_dim`, `dit_mlp_hidden` | 40, 40, 128, 13824 | |
-| `dit_in_channels`, `dit_patch`, `dit_context_dim` | 16, 2, 4096 | |
+| `dit_in_channels`, `dit_out_channels`, `dit_patch`, `dit_context_dim` | 16 (36 en I2V), 16, 2, 4096 | sin `dit_out_channels`, los mismos que entran |
 | `dit_rope_axes`, `dit_rope_theta`, `dit_norm_eps` | `44,42,42` (tiempo, alto, ancho), 10000, 1e-6 | |
 | `vae_latent_channels`, `vae_base_dim`, `vae_dim_mult`, `vae_res_blocks` | 16, 96, `1,2,4,4`, 2 | |
 | `vae_temporal_downsample`, `vae_scale`, `vae_scale_temporal` | `0,1,1`, 8, 4 | |
@@ -1043,6 +1050,14 @@ HQ44 ahorra 2,7 GB pero se nota: su salida se aparta un 16-35 % según el prompt
 vídeo cambia de escena. Frente a diffusers con el mismo ruido, un plano de costa de 33 cuadros da 13,5 dB
 con el texto exacto, 13,7 con el codificador en HQ8 y 10,3 en HQ44. Con dos bloques en FP16 (`--bloques 2`)
 el DiT del motor se aparta un 0,06-0,11 % por bloque.
+
+**I2V.** Con la misma receta y su propia importancia (cuatro fotos, 33 cuadros), 27,3 GB. Velocidad de cada paso frente a
+diffusers con la entrada forzada: 3,3/1,5/2,0/1,7 % (320×192×17, FP32) y 3,6/2,0/2,5/2,5 % y 6,6/2,9/3,1/3,0 % (480×832×33, BF16). La
+receta no se ha buscado de nuevo para este modelo.
+
+**Con poco disco.** Los dos DiT ocupan 114 GB en FP32. Si existe `transformer_2/PENDIENTE`, el conversor escribe todo
+lo anterior a `dit_low` y espera a que ese fichero desaparezca: da tiempo a soltar `transformer/` y bajar el otro. La
+cabecera de `transformer_2`, lo que no son matrices de los bloques y el embebido del tiempo tienen que estar desde el principio.
 
 La referencia con volcados es `tools/wan22/wan22_ref.py` del motor;
 `WAN22=<checkpoint> WAN22_REF=<carpeta> cargo test --release -- --ignored wan22` compara con ella las tablas
