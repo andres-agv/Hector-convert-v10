@@ -48,20 +48,46 @@ pub fn open(path: &Path) -> Result<Opened> {
     Ok(Opened { slot, header, metadata })
 }
 
+/// xxh3-128 de un tramo del fichero, leído por trozos con un búfer que se reutiliza de un
+/// tramo al siguiente. La tabla de n-gramas del Qwen4 35B pasa de 11 GB en `iq4nl_b32` (41 GB
+/// en FP16): leerla entera solo para comprobar su hash no cabe en la RAM de cualquiera.
+pub struct RangeHasher { buf: Vec<u8> }
+
+impl RangeHasher {
+    const CHUNK: usize = 16 << 20;
+
+    pub fn new() -> Self { RangeHasher { buf: Vec::new() } }
+
+    pub fn hash(&mut self, file: &File, offset: u64, size: u64) -> Result<[u8; 16]> {
+        let chunk = size.min(Self::CHUNK as u64) as usize;
+        if self.buf.len() < chunk { self.buf.resize(chunk, 0); }
+        let mut state = xxhash_rust::xxh3::Xxh3::new();
+        let mut done = 0u64;
+        while done < size {
+            let n = (size - done).min(Self::CHUNK as u64) as usize;
+            file.read_exact_at(&mut self.buf[..n], offset + done)?;
+            state.update(&self.buf[..n]);
+            done += n as u64;
+        }
+        Ok(state.digest128().to_le_bytes())
+    }
+}
+
+impl Default for RangeHasher {
+    fn default() -> Self { Self::new() }
+}
+
 /// Recalcula el hash de bytes de cada tensor (o de cada payload sin tensores) y lo
 /// compara con el índice. Devuelve los nombres que no cuadran.
 pub fn verify_tensors(path: &Path, metadata: &Metadata) -> Result<Vec<String>> {
     let file = File::open(path)?;
+    let mut hasher = RangeHasher::new();
     let mut bad = Vec::new();
     for t in &metadata.tensors {
-        let mut buf = vec![0u8; usize::try_from(t.size)?];
-        file.read_exact_at(&mut buf, t.offset)?;
-        if xxh3_128(&buf) != t.hash { bad.push(t.name.clone()); }
+        if hasher.hash(&file, t.offset, t.size)? != t.hash { bad.push(t.name.clone()); }
     }
     for c in metadata.components.iter().filter(|c| c.tensor_count == 0 && c.payload_size > 0) {
-        let mut buf = vec![0u8; usize::try_from(c.payload_size)?];
-        file.read_exact_at(&mut buf, c.payload_offset)?;
-        if xxh3_128(&buf) != c.bytes_hash { bad.push(c.name.clone()); }
+        if hasher.hash(&file, c.payload_offset, c.payload_size)? != c.bytes_hash { bad.push(c.name.clone()); }
     }
     Ok(bad)
 }

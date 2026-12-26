@@ -206,7 +206,7 @@ fn edit_seal_and_repair() {
     let moe = md.tensors[1].clone();
     // Edición completa: los pesos del tensor tocado cambian y el sellado lo deja válido.
     let to = temp("edit-ok");
-    assert_eq!(begin_edit(&base, &to, "prueba", ".moe.experts.", step::REFINE).unwrap(), 1);
+    assert_eq!(begin_edit(&base, &to, "prueba", &[".moe.experts."], step::REFINE).unwrap(), 1);
     assert!(open(&to).is_err());
     OpenOptions::new().write(true).open(&to).unwrap().write_all_at(&[7u8; 32], moe.offset).unwrap();
     assert_eq!(seal(&to, vec![], "fnv").unwrap(), 1);
@@ -217,17 +217,17 @@ fn edit_seal_and_repair() {
     assert_ne!(sealed.header.identity, open(&base).unwrap().header.identity);
     // Un tensor que no estaba en la edición no puede cambiar.
     let to = temp("edit-ajeno");
-    begin_edit(&base, &to, "prueba", ".moe.experts.", step::REFINE).unwrap();
+    begin_edit(&base, &to, "prueba", &[".moe.experts."], step::REFINE).unwrap();
     OpenOptions::new().write(true).open(&to).unwrap().write_all_at(&[7u8; 8], md.tensors[0].offset).unwrap();
     assert!(seal(&to, vec![], "").unwrap_err().to_string().contains("sin estar entre"));
     // Corte sin tocar pesos: la reparación cancela el paso y el fichero vuelve a abrirse.
     let to = temp("edit-cancel");
-    begin_edit(&base, &to, "prueba", ".moe.experts.", step::REFINE).unwrap();
+    begin_edit(&base, &to, "prueba", &[".moe.experts."], step::REFINE).unwrap();
     repair(&to).unwrap();
     assert_eq!(open(&to).unwrap().metadata.provenance.last().unwrap().state, step::CANCELLED);
     // Corte con pesos ya escritos: no se puede volver atrás.
     let to = temp("edit-medias");
-    begin_edit(&base, &to, "prueba", ".moe.experts.", step::REFINE).unwrap();
+    begin_edit(&base, &to, "prueba", &[".moe.experts."], step::REFINE).unwrap();
     OpenOptions::new().write(true).open(&to).unwrap().write_all_at(&[9u8; 16], moe.offset).unwrap();
     assert!(repair(&to).is_err());
     assert!(open(&to).is_err());
@@ -241,7 +241,7 @@ fn seal_checks_resources_and_index_checks_geometry() {
     let md = sample(&base);
     let config = md.components.iter().find(|c| c.kind == kind::CONFIG).unwrap().clone();
     let to = temp("recursos-seal");
-    begin_edit(&base, &to, "prueba", ".moe.experts.", step::REFINE).unwrap();
+    begin_edit(&base, &to, "prueba", &[".moe.experts."], step::REFINE).unwrap();
     OpenOptions::new().write(true).open(&to).unwrap().write_all_at(b"X", config.payload_offset).unwrap();
     assert!(seal(&to, vec![], "").unwrap_err().to_string().contains("recurso"));
     assert!(repair(&to).unwrap_err().to_string().contains("recurso"));
@@ -363,4 +363,49 @@ fn sampling_is_written_in_place_and_leaves_the_weights_alone() {
     assert_eq!(get(&last, "sampling_temperature"), [(2, Value::Real(0.6))]);
     assert!(get(&last, "sampling_top_k").is_empty());
     assert_eq!(get(&last, "sampling_no_thinking_temperature").len(), 1);
+}
+
+/// El hash por trozos da lo mismo que el de una pieza, también cuando el tramo no cae en
+/// múltiplos del trozo ni empieza en cero.
+#[test]
+fn range_hasher_matches_one_shot_across_chunks() {
+    use helios_convert_v10::file::RangeHasher;
+    let path = temp("trozos");
+    let bytes: Vec<u8> = (0..(40u32 << 20) + 12345).map(|i| (i ^ (i >> 11)) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut hasher = RangeHasher::new();
+    for (offset, size) in [(0usize, 0usize), (7, 1000), (3, 16 << 20), (5, (16 << 20) + 1), (4097, bytes.len() - 4097), (0, 9)] {
+        assert_eq!(hasher.hash(&file, offset as u64, size as u64).unwrap(),
+            helios_convert_v10::format::xxh3_128(&bytes[offset..offset + size]), "tramo {offset}+{size}");
+    }
+    assert!(hasher.hash(&file, 10, bytes.len() as u64).is_err(), "leer pasado el final es un error");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Varios patrones: se marcan los tensores de todos y se sellan juntos. Un patrón que no toca nada, o vacío, es un
+/// error que no deja ninguna copia.
+#[test]
+fn edit_takes_several_patterns_and_checks_them_before_copying() {
+    use helios_convert_v10::edit::{begin_edit, seal};
+    let base = temp("patrones");
+    let md = sample(&base);
+    let to = temp("patrones-ok");
+    assert_eq!(begin_edit(&base, &to, "prueba", &[".m", ".attn."], step::REFINE).unwrap(), 2);
+    let f = OpenOptions::new().write(true).open(&to).unwrap();
+    for t in &md.tensors { f.write_all_at(&[7u8; 32], t.offset).unwrap(); }
+    drop(f);
+    assert_eq!(seal(&to, vec![], "").unwrap(), 2);
+    let sealed = open(&to).unwrap().metadata;
+    let step = sealed.provenance.last().unwrap();
+    assert_eq!(step.touched, md.tensors.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+    assert_eq!(step.params[0].value, Value::Str(".m,.attn.".into()));
+
+    let to = temp("patrones-mal");
+    for (patterns, wanted) in [(vec![".m", ".lin."], ".lin."), (vec![".m", ""], "vacío"), (vec![], "patrón")] {
+        let error = begin_edit(&base, &to, "prueba", &patterns, step::REFINE).unwrap_err().to_string();
+        assert!(error.contains(wanted), "{error}");
+        assert!(!to.exists() && !to.with_extension("part").exists(), "quedó una copia tras: {error}");
+    }
+    for name in ["patrones", "patrones-ok"] { let _ = std::fs::remove_file(std::env::temp_dir().join(format!("hnf10-{}-{name}.hnf", std::process::id()))); }
 }

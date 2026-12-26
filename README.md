@@ -134,7 +134,9 @@ Gemma 4 elige formato con sus propias opciones (`--compacto`, `--ple`, `--embedd
 expertos del 26B en HQ52 en las capas que se digan), `--like` para repetir la receta de otro HNF); ver
 `hnf10 convert --help`. Otras órdenes: `migrate` (HNFv9 a v10), `add-vision`, `requantize`, `sampling` (escribe el
 muestreo del fabricante en un HNF ya convertido, sin tocar los pesos; docs/HNFV10.md §26), `compare` y,
-para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`.
+para herramientas que modifican pesos, `begin-edit`, `seal` y `repair`. `begin-edit --touch` dice qué tensores
+puede cambiar la herramienta, por trozos de su nombre y separados por comas (`--touch .m,.attn.,.lin.` para
+`qwen35_refine --attn 1` del motor); `seal` se niega si cambió cualquier otro.
 
 ## Añadir una familia
 

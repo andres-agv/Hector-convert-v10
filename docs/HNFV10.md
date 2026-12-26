@@ -145,6 +145,10 @@ afectados. Si todos coinciden con los antiguos, la escritura no llegó a empezar
 paso como cancelado. Si todos coinciden con los nuevos, terminó: se cierra como completo. En
 cualquier otro caso el fichero no se puede reparar y hay que regenerarlo.
 
+`begin-edit --touch` acepta varios textos, separados por comas, y marca los tensores cuyo nombre contiene alguno. Cada
+uno tiene que tocar algo; si no, no se copia nada. `seal`, `repair` y `verify` leen por trozos de 16 MiB: su RAM no depende
+del tamaño de los tensores.
+
 ## 8. Memoria de trabajo
 
 Cada fórmula: bytes fijos y una lista de términos {variable u32, exponente u32, coeficiente

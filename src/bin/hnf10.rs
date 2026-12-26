@@ -109,8 +109,10 @@ enum Command {
         #[arg(long)] to: PathBuf,
         /// Herramienta que hará la edición, para la procedencia.
         #[arg(long, default_value = "hnf_refine")] tool: String,
-        /// Se tocan los tensores cuyo nombre contiene este texto.
-        #[arg(long, default_value = ".moe.experts.")] touch: String,
+        /// Se tocan los tensores cuyo nombre contiene alguno de estos textos: separados por comas o
+        /// repitiendo la opción. Cada uno tiene que tocar algo. Para `qwen35_refine`, `.m`, y con su `--attn 1`,
+        /// `.m,.attn.,.lin.` (sin `.lin.` si el modelo no tiene capas lineales).
+        #[arg(long, value_delimiter = ',', default_value = ".moe.experts.")] touch: Vec<String>,
     },
     /// Cierra una edición: hashes nuevos, comprobación del resto y parámetros del registro.
     Seal {
