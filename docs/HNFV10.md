@@ -89,7 +89,7 @@ Cada entrada (100 bytes):
 | Campo | Tipo |
 |---|---|
 | id | u32, único en el fichero |
-| tipo | u32: 1 texto, 2 visión, 3 audio, 4 vídeo, 5 difusión (genera imagen), 6 autoencoder de imagen, 16 tokenizer, 17 configuración, 18 plantilla |
+| tipo | u32: 1 texto, 2 visión, 3 audio, 4 vídeo, 5 difusión (genera imagen), 6 autoencoder de imagen, 16 tokenizer, 17 configuración, 18 plantilla, 19 LoRA de la cabeza (§28) |
 | flags | u32: bit 0 obligatorio |
 | nombre | cadena |
 | payload | u64 offset, u64 tamaño, u32 alineación |
@@ -163,7 +163,7 @@ componente puede declarar una cota fija calculada en el máximo admitido.
 Lista ordenada de pasos. Cada paso:
 
 - tipo: convertir, capturar importancia, refinar, sellar, migrar, añadir componente (6),
-  recuantizar (7), escribir el muestreo (8);
+  recuantizar (7), escribir el muestreo (8), poner o quitar una LoRA (9);
 - estado: completo, en curso o cancelado;
 - herramienta, versión y commit;
 - identidad de entrada y de salida;
@@ -1066,3 +1066,33 @@ cabecera de `transformer_2`, lo que no son matrices de los bloques y el embebido
 La referencia con volcados es `tools/wan22/wan22_ref.py` del motor;
 `WAN22=<checkpoint> WAN22_REF=<carpeta> cargo test --release -- --ignored wan22` compara con ella las tablas
 de modulación.
+
+## 28. LoRA de la cabeza dentro del HNF (2026-12-29)
+
+Un HNF de texto ya convertido puede llevar una LoRA que solo toque la cabeza, la matriz que da la puntuación de
+cada palabra. Sirve para corregir qué palabra se elige sin tocar lo que calculan las capas; nace para el Qwen4
+35B, que a veces mete una palabra en chino en mitad de una frase en otro idioma.
+
+```
+hnf10 add-lora modelo.hnf <carpeta PEFT>
+hnf10 remove-lora modelo.hnf
+```
+
+Con eso basta: el fichero declara que la lleva y el motor la carga solo. Se llama como la carpeta; `--name` pone otro
+nombre y `--source` apunta en la procedencia de dónde sale y con qué licencia. Para probar una sin guardarla,
+el motor la suma en marcha con `--lora <carpeta PEFT>`.
+
+- **Componente:** tipo 19, opcional y sin tensores en el índice, como la plantilla. Es a propósito: un motor anterior
+  rechaza un fichero con tensores de un tipo que no conoce, pero pasa por alto un recurso opcional, así que abre
+  el modelo y funciona sin la LoRA. Uno por fichero.
+- **Payload:** un safetensors con `lm_head.lora_down` [rango, ancho] y `lm_head.lora_up` [vocabulario, rango], en
+  FP16, esta ya multiplicada por la escala (`alpha / r`, o `alpha / √r` con rsLoRA). El motor hace
+  `logits += lora_up · (lora_down · x)`, con x la entrada de la cabeza.
+- **En el sitio:** el payload y los metadatos nuevos van detrás de lo que hay y después se cambia de cabecera (§2), sin
+  copiar el modelo ni leer sus pesos. Si se corta, sigue mandando lo de antes. Poner otra sustituye a la anterior, cuyos
+  bytes se quedan en el fichero sin usar. Tras `remove-lora` la identidad vuelve a ser la de antes.
+- **Se rechaza** la que toca cualquier otra matriz, la que no cuadra con la cabeza y la que usa algo que aquí no se
+  aplica (DoRA, `modules_to_save`, sesgos, rangos por matriz).
+
+Va aparte y no fundida en la cabeza porque la del Qwen4 está en HQ44: fundirla pediría la matriz original y volver a
+cuantizar, y no se podría apagar.

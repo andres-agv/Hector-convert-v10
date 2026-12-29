@@ -34,8 +34,10 @@ pub mod kind {
     pub const TOKENIZER: u32 = 16;
     pub const CONFIG: u32 = 17;
     pub const TEMPLATE: u32 = 18;
+    /// LoRA de la cabeza, un safetensors (lora.rs).
+    pub const LORA: u32 = 19;
     pub fn known(k: u32) -> bool {
-        matches!(k, TEXT | VISION | AUDIO | VIDEO | DIFFUSION | AUTOENCODER | TOKENIZER | CONFIG | TEMPLATE)
+        matches!(k, TEXT | VISION | AUDIO | VIDEO | DIFFUSION | AUTOENCODER | TOKENIZER | CONFIG | TEMPLATE | LORA)
     }
 }
 
@@ -48,6 +50,7 @@ pub mod step {
     pub const ADD_COMPONENT: u32 = 6;
     pub const REQUANTIZE: u32 = 7;
     pub const SAMPLING: u32 = 8;
+    pub const LORA: u32 = 9;
     pub const COMPLETE: u32 = 1;
     pub const IN_PROGRESS: u32 = 2;
     pub const CANCELLED: u32 = 3;

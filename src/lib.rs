@@ -3,6 +3,7 @@
 
 // Contenedor HNFv10.
 pub mod format;
+pub mod lora;
 pub mod metadata;
 pub mod file;
 pub mod pio;

@@ -104,6 +104,23 @@ enum Command {
         #[arg(long)] no_thinking: Option<String>,
         #[arg(long, default_value = "")] commit: String,
     },
+    /// Guarda en un HNF de texto ya convertido una LoRA que solo toque la cabeza (docs/HNFV10.md §28), en el
+    /// propio fichero y sin tocar los pesos. Si ya llevaba una, la sustituye.
+    AddLora {
+        file: PathBuf,
+        /// Carpeta del adaptador PEFT: adapter_config.json y adapter_model.safetensors.
+        lora: PathBuf,
+        /// Con qué nombre se guarda; es el que dice el motor al cargar. Por defecto, el de la carpeta.
+        #[arg(long)] name: Option<String>,
+        /// De dónde sale y su licencia, para la procedencia.
+        #[arg(long, default_value = "")] source: String,
+        #[arg(long, default_value = "")] commit: String,
+    },
+    /// Quita la LoRA que se guardó con add-lora.
+    RemoveLora {
+        file: PathBuf,
+        #[arg(long, default_value = "")] commit: String,
+    },
     /// Copia un HNFv10 y deja la copia «en curso» para que una herramienta modifique pesos.
     BeginEdit {
         #[arg(long)] from: PathBuf,
@@ -398,6 +415,19 @@ fn main() -> Result<()> {
             let plain = no_thinking.as_deref().map(sampling::parse).transpose()?;
             let changed = sampling::set(&file, (!values.is_empty()).then_some(&values), plain.as_ref(), &commit)?;
             println!("{}: {}", file.display(), if changed { "muestreo escrito" } else { "ya lo llevaba, no cambia nada" });
+        }
+        Command::AddLora { file, lora, name, source, commit } => {
+            let l = helios_convert_v10::lora::read_peft(&lora)?;
+            let name = match name {
+                Some(name) => name,
+                None => lora.canonicalize()?.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            };
+            helios_convert_v10::lora::add(&file, &l, &name, &source, &commit)?;
+            println!("{}: LoRA «{name}» guardada, rango {}, escala {}", file.display(), l.rank, l.scale);
+        }
+        Command::RemoveLora { file, commit } => {
+            helios_convert_v10::lora::remove(&file, &commit)?;
+            println!("{}: sin LoRA", file.display());
         }
         Command::BeginEdit { from, to, tool, touch } => {
             let n = edit::begin_edit(&from, &to, &tool, &touch, step::REFINE)?;
