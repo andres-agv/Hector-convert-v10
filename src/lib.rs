@@ -25,6 +25,8 @@ pub mod wan22;
 pub mod wan22_lora;
 pub mod inkling2;
 pub mod inkling2_vision;
+pub mod glimmer;
+pub mod glimmer_parts;
 
 // Traídos de helios_convert_v9.1 en 79835e4 (rama gemma4-26b-moe): codificadores HQS, mapeo
 // de modelos, safetensors, tokenizer HTF3, configuración binaria y plan de Gemma 4 MoE. Desde

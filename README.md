@@ -19,6 +19,7 @@ lleva escrito.
 | Qwen-Image-2512 | `QwenImagePipeline` (diffusers) | generación de imagen con la LoRA Lightning fusionada y la modulación en tablas ([§22](docs/HNFV10.md)) |
 | Wan 2.2 T2V-A14B e I2V-A14B | `WanPipeline`, `WanImageToVideoPipeline` (diffusers) | vídeo desde texto (T2V) o desde una foto y texto (I2V) en 4 pasos: UMT5-XXL, los dos DiT con sus LoRA fusionadas y la modulación en tablas, y el VAE ([§27](docs/HNFV10.md)) |
 | Inkling 2 Mini | `inkling2_loop` | texto y visión; expertos NVFP4/MXFP8 tal cual (`experts=original`) o recuantizados ([§23](docs/HNFV10.md)) |
+| Muse Glimmer 1.5 30B INT4 | `muse_glimmer` | texto, visión y borrador DFlash-2; los pesos INT4 oficiales tal cual, sin opciones de formato ([§29](docs/HNFV10.md)) |
 | MiniCPM5 MoE | `minicpm5_moe` | texto; los expertos sueltos del checkpoint se juntan, importancia por experto ([§24](docs/HNFV10.md)) |
 
 Cualquier tensor del checkpoint que la conversión no conoce la para: un modelo al que le

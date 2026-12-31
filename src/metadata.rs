@@ -31,13 +31,15 @@ pub mod kind {
     pub const DIFFUSION: u32 = 5;
     /// Autoencoder de imagen: latentes a píxeles y al revés (`vae.*`).
     pub const AUTOENCODER: u32 = 6;
+    /// Borrador para el decode especulativo (`draft.*`): propone tokens que el texto comprueba.
+    pub const DRAFT: u32 = 7;
     pub const TOKENIZER: u32 = 16;
     pub const CONFIG: u32 = 17;
     pub const TEMPLATE: u32 = 18;
     /// LoRA de la cabeza, un safetensors (lora.rs).
     pub const LORA: u32 = 19;
     pub fn known(k: u32) -> bool {
-        matches!(k, TEXT | VISION | AUDIO | VIDEO | DIFFUSION | AUTOENCODER | TOKENIZER | CONFIG | TEMPLATE | LORA)
+        matches!(k, TEXT | VISION | AUDIO | VIDEO | DIFFUSION | AUTOENCODER | DRAFT | TOKENIZER | CONFIG | TEMPLATE | LORA)
     }
 }
 
@@ -340,6 +342,10 @@ impl Metadata {
             // 2 escalas E4M3, o 32 B de E4M3 y una escala E8M0.
             "nvfp4" => (elements % 32 == 0).then(|| elements / 32 * 18),
             "mxfp8" => (elements % 32 == 0).then(|| elements / 32 * 33),
+            // Los 4 bits de Muse Glimmer tal como los publica Meta: por 256 pesos, 128 B de códigos y {escala,
+            // desplazamiento} FP16 (al final del tensor); y su visión, por 32, {escala, mínimo} y 16 B.
+            "fq4_g256" => block(132),
+            "q4a_b32" => (elements % 32 == 0).then(|| elements / 32 * 20),
             "q8_b32" | "iq4nl_b32" => crate::hqs::b32::size(dtype, elements as usize).map(|b| b as u64),
             _ => None,
         }

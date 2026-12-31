@@ -79,6 +79,9 @@ enum Command {
         #[arg(long, default_value_t = 8)] pasos: usize,
         /// Qwen-Image-2512 y Wan 2.2, para pruebas: solo los primeros N bloques de cada DiT.
         #[arg(long)] bloques: Option<usize>,
+        /// Muse Glimmer: la carpeta del borrador DFlash-2 (el repositorio `-assistant`); por defecto,
+        /// `assistant/` del checkpoint (docs/HNFV10.md §29).
+        #[arg(long)] borrador: Option<PathBuf>,
         #[arg(long, default_value = "")] commit: String,
         #[arg(long, default_value_t = 10)] threads: usize,
     },
@@ -201,7 +204,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, lora, pasos, bloques, commit, threads } => {
+        Command::Convert { model, out, vision, compacto, ple, embedding, attention, attention_v, mlp, mlp_down, like, dense_hq8, experts_down_hq52, importance, escalones, lora, pasos, bloques, borrador, commit, threads } => {
             rayon_threads(threads)?;
             if helios_convert_v10::qimage2512::is_qimage2512(&model) {
                 // Qwen-Image-2512 con su LoRA Lightning: escalones por --escalones (text, dit, io).
@@ -249,6 +252,21 @@ fn main() -> Result<()> {
                 println!("{} convertido: identidad {}", out.display(), identity.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 return Ok(());
             }
+            if helios_convert_v10::glimmer::is_glimmer(&model) {
+                // Muse Glimmer 1.5 INT4: los pesos van como los publica Meta, con la visión y el borrador.
+                anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none()
+                    && attention.is_none() && attention_v.is_none() && mlp.is_none() && mlp_down.is_none() && like.is_none()
+                    && importance.is_none() && escalones.is_none(),
+                    "Muse Glimmer no lleva opciones de formato: sus pesos INT4 se copian tal cual, con la visión");
+                let own = model.join("assistant");
+                let draft = borrador.or_else(|| own.join("config.json").exists().then_some(own));
+                if draft.is_none() { eprintln!("aviso: sin borrador (ni --borrador ni {}/assistant): el HNF va sin acelerador", model.display()); }
+                let identity = helios_convert_v10::glimmer::convert(&helios_convert_v10::glimmer::Options {
+                    model: &model, out: &out, commit: &commit, draft: draft.as_deref() })?;
+                println!("{} convertido: identidad {}", out.display(), hex(&identity));
+                return Ok(());
+            }
+            anyhow::ensure!(borrador.is_none(), "--borrador es de Muse Glimmer");
             if helios_convert_v10::qimage21::is_qimage21(&model) {
                 // Qwen-Image-2.1 (hex-image), en formato diffusers: sus escalones van por --escalones (text, dit, io).
                 anyhow::ensure!(!vision && !compacto && !dense_hq8 && experts_down_hq52.is_none() && ple.is_none() && embedding.is_none() && attention.is_none() && attention_v.is_none()

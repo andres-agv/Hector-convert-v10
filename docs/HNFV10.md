@@ -89,7 +89,7 @@ Cada entrada (100 bytes):
 | Campo | Tipo |
 |---|---|
 | id | u32, único en el fichero |
-| tipo | u32: 1 texto, 2 visión, 3 audio, 4 vídeo, 5 difusión (genera imagen), 6 autoencoder de imagen, 16 tokenizer, 17 configuración, 18 plantilla, 19 LoRA de la cabeza (§28) |
+| tipo | u32: 1 texto, 2 visión, 3 audio, 4 vídeo, 5 difusión (genera imagen), 6 autoencoder de imagen, 7 borrador para el decode especulativo (§29), 16 tokenizer, 17 configuración, 18 plantilla, 19 LoRA de la cabeza (§28) |
 | flags | u32: bit 0 obligatorio |
 | nombre | cadena |
 | payload | u64 offset, u64 tamaño, u32 alineación |
@@ -1096,3 +1096,60 @@ el motor la suma en marcha con `--lora <carpeta PEFT>`.
 
 Va aparte y no fundida en la cabeza porque la del Qwen4 está en HQ44: fundirla pediría la matriz original y volver a
 cuantizar, y no se podría apagar.
+
+## 29. Muse Glimmer 1.5 30B INT4 (2026-12-31)
+
+```
+hnf10 convert --model Muse-Glimmer-1.5-30B-INT4/ --out muse-glimmer-1.5-30b-int4-vision.v10.hnf
+```
+
+Se reconoce por `model_type: muse_glimmer` y solo admite el repositorio INT4 oficial. El modelo se entrenó para esa
+rejilla de 4 bits, así que **no se recuantiza nada**: se copian los códigos, las escalas y los desplazamientos, y no hay
+opciones de formato. El borrador es otro repositorio (`-assistant`): se busca en `assistant/` dentro del checkpoint, o donde diga
+`--borrador`; sin él, el HNF va sin acelerador. Código en `src/glimmer.rs` y `src/glimmer_parts.rs`.
+
+| componente | tipo | tensores | tamaño |
+|---|---|---|---|
+| 1 texto (52 capas) | 1 | 627 | 14,37 GB |
+| 5 visión (50 capas) | 2, opcional | 809 | 1,66 GB |
+| 6 borrador DFlash-2 (5 capas) | 7, opcional | 81 | 1,75 GB |
+
+Formatos:
+
+| dtype | dónde | disposición |
+|---|---|---|
+| `fq4_g256` | las matrices del texto (embebido y cabeza incluidos) y las del borrador | 132 B por 256 pesos, en dos planos: primero todos los códigos del tensor, `[N, K/2]`; detrás, por fila y grupo de 256, {escala, desplazamiento} FP16. Peso = (código + desplazamiento) · escala |
+| `q4a_b32` | visión: `q`, `k`, `proj`, `fc1` | bloques de 20 B por 32 pesos: escala y mínimo FP16 y 16 B de códigos. Peso = código · escala + mínimo |
+| `q8_b32` | visión: `v`, `fc2` | el de siempre: escala FP16 y 32 códigos i8 |
+| `fp16` | lo que viene en BF16: normas, sesgos, proyector, convoluciones y selector | |
+
+En los de 4 bits el nibble bajo es la columna par. Las filas de q y k van en el orden `rotate_half`. El fabricante redondea
+además cada peso a BF16. Al pasar a FP16, 28.456 valores muy pequeños no caben exactos; el que más se mueve, 3e-8.
+
+Propiedades, en la configuración:
+
+- **Texto:** `text_family = muse_glimmer`, `layer_types` (`s` ventana de `sliding_window`, `g` completa), `rope_global_layers = false`
+  (las completas no llevan posición), `attn_gate = output_sigmoid` (σ(gate·x) multiplica la salida antes de `o_proj`), `qk_norm =
+  rms_unscaled` y `q_scale`, `layer_norm_weight_offset = 1` (las cuatro normas de la capa multiplican por 1 + peso; la final, por
+  el peso), `post_norm_eps`, `embed_norm` (RMSNorm sin pesos tras el embebido; el borrador lo usa sin ella), `output_multiplier`,
+  `final_logit_softcapping`, `stop_token_ids`.
+- **Con qué se entrenó** (`qat_quantization_spec.json`): `kv_quant = fq4`, `kv_quant_group = 32`, `kv_quant_layers = g`: K (tras su norma) y V de
+  las capas completas en 4 bits, por token y cabeza, con la rejilla de los pesos y grupos de 32; las de ventana, sin
+  cuantizar. `activation_quant = int8_symmetric_per_token`: las entradas de las matrices del texto, salvo el embebido. El fabricante
+  admite dejar las activaciones en FP16.
+- **Turno:** `channel_*`. Un mensaje es `<|start|>rol[ to=destinatario]<|message|>…`, cerrado con `<|eom|>` (el turno sigue) o `<|eot|>` (acaba).
+  Destinatarios: `self` (razonamiento), `commentary`, `user`. No se escriben `chat_*`, que describen un turno ChatML.
+- **Agente:** `reasoning_efforts` (nombre=valor, de la plantilla), `reasoning_effort_default = xhigh`, `agent_reasoning_effort = high` (el
+  fabricante recomienda `high` o `xhigh` para agentes; elegir `high` es de esta conversión), `tool_syntax = atem_xml`, `tool_calls_open`,
+  `tool_calls_close` y `tool_calls_per_message = 1`. El muestreo, en `sampling_*` (§26): 1,0, top-k 64, top-p 0,95.
+- **Visión:** `vision_family = muse_glimmer` y `vision_*` (`vision_layer_types`: `w` ventana de `vision_grid` parches de lado, `g` completa), más los ids
+  de imagen y vídeo.
+- **Borrador**, como propiedades de su componente: `draft_family = dflash2` y `draft_*`. `draft_block` incluye el último token
+  aceptado. Usa el embebido y la cabeza del texto, sin `output_multiplier` ni límite de logits.
+
+`ignore_merges` del tokenizer no se guarda: las fusiones alcanzan los 200.000 tokens del vocabulario y no cambia ningún id.
+
+**Comprobado:** los 754 pesos cuantizados, reconstruidos desde el HNF con un lector aparte, son iguales bit a bit a los de la
+fórmula publicada; los 2.925 tensores de los dos repositorios se usan; la plantilla es igual byte a byte; el
+tokenizer del HNF da los mismos ids que `tokenizers` en 547 textos (371.762 ids). **Sin comprobar:** ningún motor lo ha
+ejecutado todavía. Hace falta uno que conozca el componente 7, `fq4_g256` y `q4a_b32`.
